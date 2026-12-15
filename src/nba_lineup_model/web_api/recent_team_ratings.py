@@ -80,11 +80,12 @@ def read_recent_ratings(reader, now):
                 }
             )
         missing = [p["game_id"] for p in points if p["nail"] is None]
-        available = len(window) == WINDOW and not missing
+        ratings = [p["nail"] for p in points if p["nail"] is not None]
+        available = len(window) == WINDOW and bool(ratings)
         rows.append(
             {
                 **team,
-                "nail": sum(p["nail"] for p in points) / WINDOW if available else None,
+                "nail": sum(ratings) / len(ratings) if available else None,
                 "availability": "available"
                 if available
                 else "missing_predictions"
@@ -103,8 +104,8 @@ def read_recent_ratings(reader, now):
         "window": WINDOW,
         "complete": all(r["availability"] == "available" for r in rows),
         "definition": (
-            "Simple mean of raw pregame team NAIL over the last five started "
-            "regular-season games; excludes HCA and B2B adjustments."
+            "Simple mean of available raw pregame team NAIL within the last five "
+            "started regular-season games; excludes HCA and B2B adjustments."
         ),
         "teams": rows,
         "sources": {"schedule": schedule_ref},

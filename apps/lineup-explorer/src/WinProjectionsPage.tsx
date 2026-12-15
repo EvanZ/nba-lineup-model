@@ -1130,7 +1130,7 @@ export function WinProjectionsPage() {
                 ["current_record", "W-L", "Current W-L"],
                 ["current_wins_upper_tail", "P(≥W)", "Preseason probability of at least the current wins through this many games"],
                 ["team_strength", "PS NAIL", "Preseason team strength (NAIL)"],
-                ["recent_nail", "L5 NAIL", "Mean raw pregame NAIL over the last five started games, excluding HCA/B2B"],
+                ["recent_nail", "L5 NAIL", "Mean of available raw pregame NAIL in the last five started games, excluding HCA/B2B"],
                 ["betmgm_win_total", "BetMGM", "BetMGM win total"],
                 ["projected_wins", "Proj.", "Projected wins"],
                 ["delta", "Δ", "Projected wins minus BetMGM win total"],
@@ -1160,7 +1160,7 @@ export function WinProjectionsPage() {
                 <td className="win-forecast-current-record" title={currentRecord ? `Through ${currentRecord.last_game_date}` : recordsError ?? "Loading current W-L record"}>{currentRecord ? `${currentRecord.wins}-${currentRecord.losses}` : recordsError ? "—" : "…"}</td>
                 <td className="win-forecast-upper-tail" title={currentRecord && currentWinsUpperTail !== undefined ? `Frozen preseason probability of at least ${currentRecord.wins} wins through ${currentRecord.games} games` : recordsError ?? "Waiting for current W-L record"}>{currentWinsUpperTail === undefined ? "—" : `${(currentWinsUpperTail * 100).toFixed(1)}%`}</td>
                 <td className={`win-forecast-ps-nail ${psNail !== undefined && psNail < 0 ? "negative" : "positive"}`} title="Saved preseason team strength">{psNail === undefined ? "—" : formatRating(psNail)}</td>
-                <td className={`win-forecast-recent-nail ${recent?.nail != null && recent.nail < 0 ? "negative" : "positive"}`} title={recent?.nail != null ? `Mean raw pregame NAIL over five games through ${recent.last_game_date}; excludes HCA/B2B${recent.points.some(point => point.purpose === "historical_replay") ? "; includes historical replays" : ""}` : recent ? recent.game_count < 5 ? "Five started games are required for L5 NAIL." : "A prediction is missing from the last five games." : recentRatingsError ?? "Loading L5 NAIL"}>{recent?.nail != null ? formatRating(recent.nail) : recentRatings || recentRatingsError ? "—" : "…"}</td>
+                <td className={`win-forecast-recent-nail ${recent?.nail != null && recent.nail < 0 ? "negative" : "positive"}`} title={recent?.nail != null ? `Mean raw pregame NAIL from ${recent.points.filter(point => point.purpose !== null).length} of ${recent.game_count} games through ${recent.last_game_date}. Excludes HCA/B2B${recent.points.some(point => point.purpose === "historical_replay") ? "; includes historical replays" : ""}` : recent ? recent.game_count < 5 ? "Five started games are required for L5 NAIL." : "No eligible saved forecasts in the last five games." : recentRatingsError ?? "Loading L5 NAIL"}>{recent?.nail != null ? formatRating(recent.nail) : recentRatings || recentRatingsError ? "—" : "…"}</td>
                 <td title={marketIntervalDescription(item)}>{item.betmgm_win_total?.toFixed(1) ?? "-"}</td>
                 <td className="win-forecast-wins">{item.projected_wins.toFixed(1)}</td>
                 <td className={directionClass}>{delta === null ? "-" : `${direction} ${formatRating(delta)}`}</td>
