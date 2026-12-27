@@ -116,25 +116,34 @@ def test_exact_mean_only_five_started_games_and_one_pointer_per_game(source):
     legacy.assert_not_called()
 
 
-def test_missing_prediction_is_not_replaced_with_an_older_game(source):
+@pytest.mark.parametrize("missing_count", [1, 5])
+def test_averages_only_available_ratings_within_last_five_games(source, missing_count):
     s3, _, client, records, _ = source
-    game = next(
+    team_records = [
         r
         for r in records.values()
-        if r["game_date_pacific"] == "2026-11-16" and r["home"]["team"] == "T01"
-    )
-    root, _ = publish(s3, game)
-    del s3.objects[root + "latest.json"]
-    data = client.get("/api/recent-team-ratings").json()
-    assert data["complete"] is False
-    missing = [r for r in data["teams"] if r["availability"] != "available"]
-    assert [r["team"] for r in missing] == ["T01", "T02"]
-    assert all(
-        r["nail"] is None
-        and r["game_count"] == 5
-        and r["missing_prediction_game_ids"] == [game["game_id"]]
-        for r in missing
-    )
+        if r["home"]["team"] == "T01" and "12" <= r["game_date_pacific"][-2:] <= "16"
+    ]
+    omitted = team_records[-missing_count:]
+    for record in omitted:
+        root, _ = publish(s3, record)
+        del s3.objects[root + "latest.json"]
+    response = client.get("/api/recent-team-ratings")
+    assert response.status_code == 200
+    data = response.json()
+    retained = team_records[:-missing_count]
+    assert data["complete"] == bool(retained)
+    for team, side in zip(data["teams"][:2], ("home", "away"), strict=True):
+        assert team["game_count"] == 5
+        assert team["missing_prediction_game_ids"] == [r["game_id"] for r in omitted]
+        assert [p["game_id"] for p in team["points"]] == [r["game_id"] for r in team_records]
+        if retained:
+            expected = sum(r["components"][side + "_player_total"] for r in retained) / len(
+                retained
+            )
+            assert team["availability"] == "available" and team["nail"] == pytest.approx(expected)
+        else:
+            assert team["availability"] == "missing_predictions" and team["nail"] is None
     assert not any("game_date_pacific=2026-11-11" in key for _, key in s3.calls)
 
 
