@@ -163,6 +163,35 @@ def test_transaction_signing_immediately_supplies_name_and_roster_match_without_
     assert 'official NBA transactions' in next(iter(events.values()))['message']
 
 
+def test_draft_only_trade_does_not_block_transaction_player_names(saved):
+    index(saved, [[1, "Existing", "Player"]])
+    draft = {
+        "Transaction_Type": "Trade", "PLAYER_ID": 0.0, "TEAM_ID": 1610612756,
+        "PLAYER_SLUG": None,
+        "TRANSACTION_DESCRIPTION": "Phoenix Suns received draft consideration from New Orleans Pelicans.",
+    }
+    day = "2026-12-03"
+    resource = NBAPlayerNamesResource(season="2026-27")
+    key = transactions(saved, day, [draft])
+    raw = saved[key]
+
+    names, reference = resource.load()
+    assert names == {1: "Existing Player"}
+    assert reference["transactions"] == {}
+    assert reference["unresolved_transaction_player_ids"] == []
+    assert saved[key] == raw
+
+    transactions(saved, day, [draft, {}])
+    names, reference = resource.load()
+    assert names == {1: "Existing Player", 1643572: "Rafael Castro"}
+    assert reference["transaction_player_ids"] == [1643572]
+    assert reference["transactions"][day]["sha256"] == sha256(saved[key]).hexdigest()
+
+    transactions(saved, day, [{**draft, "TRANSACTION_DESCRIPTION": "Phoenix Suns acquired a player."}])
+    with pytest.raises(ValueError, match="Invalid player ID"):
+        resource.load()
+
+
 def test_playerindex_remains_authoritative_and_unused_transactions_are_not_dependencies(saved):
     index(saved,[[1643572,'Rafael','Castro']]);transactions(saved,'2026-11-16',[{'TRANSACTION_DESCRIPTION':'Different spelling'}])
     names,ref=NBAPlayerNamesResource(season='2026-27').load()

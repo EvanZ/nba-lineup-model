@@ -16,7 +16,7 @@ from dagster import ConfigurableResource
 from ..utils import (NBA_TEAM_IDS, build_rosters, confirm_same_day_box_roster, game_roster, nba_id, official_json, opening_ids,
                      saved_pregame_roster, ten_day_signings)
 
-from ...utils import DATA_BUCKET, ERRORS_PREFIX, PACIFIC
+from ...utils import DATA_BUCKET, ERRORS_PREFIX, PACIFIC, is_draft_only_trade
 
 ROOT = "lake/artifacts/rosters"
 
@@ -101,6 +101,9 @@ class NBARosterArchive(ConfigurableResource):
                     raise ValueError(f"Transaction lies outside its date partition {day}.")
                 if datetime.fromisoformat(row["first_observed_at"]).tzinfo is None:
                     raise ValueError("Transaction lacks a timezone-aware first observation.")
+                if is_draft_only_trade(row):
+                    # The official archive still records the draft assets and their provenance.
+                    continue
                 rows.append(row)
             references[day.isoformat()] = {**reference, "last_polled_at": record["last_polled_at"]}
         return rows, references

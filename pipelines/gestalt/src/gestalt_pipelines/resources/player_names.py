@@ -10,7 +10,7 @@ from urllib.parse import parse_qsl, urlparse
 import boto3
 from dagster import ConfigurableResource
 
-from ..utils import DATA_BUCKET
+from ..utils import DATA_BUCKET, is_draft_only_trade
 
 
 TRANSACTIONS_URL = "https://stats.nba.com/js/data/playermovement/NBA_Player_Movement.json"
@@ -106,15 +106,17 @@ class NBAPlayerNamesResource(ConfigurableResource):
                 raise ValueError("Invalid official NBA transaction identity source.")
             used = False
             for row in record["transactions"]:
+                if (date.fromisoformat(row["TRANSACTION_DATE"][:10]).isoformat() != day
+                        or datetime.fromisoformat(row["first_observed_at"]).tzinfo is None):
+                    raise ValueError("Invalid transaction date/observation identity.")
+                if is_draft_only_trade(row):
+                    continue
                 value = row["PLAYER_ID"]
                 if isinstance(value, bool):
                     raise ValueError("Invalid player ID in official NBA transactions.")
                 pid = int(value)
                 if pid <= 0 or pid != float(value):
                     raise ValueError("Invalid player ID in official NBA transactions.")
-                if (date.fromisoformat(row["TRANSACTION_DATE"][:10]).isoformat() != day
-                        or datetime.fromisoformat(row["first_observed_at"]).tzinfo is None):
-                    raise ValueError("Invalid transaction date/observation identity.")
                 if pid in indexed_ids or pid in learned:
                     continue
                 used = True

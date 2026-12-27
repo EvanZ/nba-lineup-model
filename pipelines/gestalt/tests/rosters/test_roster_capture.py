@@ -166,6 +166,37 @@ def test_signing_without_a_name_succeeds(roster_job):
     assert 999999 in record["teams"][str(SECOND)]
 
 
+@pytest.mark.parametrize(("description", "succeeds"), [
+    ("Phoenix Suns received draft consideration from New Orleans Pelicans.", True),
+    ("Phoenix Suns acquired a player from New Orleans Pelicans.", False),
+])
+def test_only_draft_consideration_allows_a_trade_without_a_player(roster_job, description, succeeds):
+    job, objects, _, writes, _ = roster_job
+    phoenix = 1610612756
+    key = f"lake/raw/nba/transactions/season={SEASON}/game_date_pacific={DAY}/latest.json"
+    source = json.loads(objects[key])
+    source["transactions"].append({
+        "Transaction_Type": "Trade", "TRANSACTION_DATE": f"{DAY}T00:00:00",
+        "PLAYER_ID": 0.0, "TEAM_ID": phoenix, "first_observed_at": STAMP.isoformat(),
+        "TRANSACTION_DESCRIPTION": description,
+    })
+    raw = objects[key] = json.dumps(source).encode()
+
+    result = job.execute_in_process(partition_key=str(DAY), raise_on_error=False)
+
+    assert result.success is succeeds
+    assert objects[key] == raw
+    if not succeeds:
+        assert not writes
+        assert "Invalid NBA identity: 0.0" in result.failure_data_for_node("rosters_by_date").error.cause.message
+        return
+    record = json.loads(objects[writes[0]])
+    assert 1 not in record["teams"][str(FIRST)]
+    assert 1 in record["teams"][str(SECOND)]
+    assert record["team_metadata"][str(phoenix)]["last_transaction_date_pacific"] is None
+    assert record["inputs"]["transactions"][str(DAY)]["sha256"] == sha256(raw).hexdigest()
+
+
 def test_missing_transaction_date_is_not_treated_as_an_empty_day(roster_job):
     job, objects, _, writes, _ = roster_job
     del objects[f"lake/raw/nba/transactions/season={SEASON}/game_date_pacific=2026-11-07/latest.json"]
