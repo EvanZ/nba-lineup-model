@@ -161,26 +161,29 @@ class MinutesArchive(ConfigurableResource):
             raise MinutesError("Invalid canonical roster reference.")
         return ref
 
-    def load_day(self, day: str) -> tuple[dict, dict]:
+    def load_day(self, day: str, *, require_injuries: bool = True) -> tuple[dict, dict]:
         stints_prefix = f"lake/artifacts/stints/season={self.season}/game_date_pacific={day}/"
         injuries_prefix = f"lake/artifacts/injury_status_by_game_date/season={self.season}/game_date_pacific={day}/"
         roster_prefix = f"lake/artifacts/rosters/season={self.season}/game_date_pacific={day}/"
         refs = {
             "stints": self._pointer_ref(stints_prefix),
-            "injuries": self._pointer_ref(injuries_prefix), "rosters": self._roster_ref(day),
+            "injuries": self._pointer_ref(injuries_prefix) if require_injuries else None,
+            "rosters": self._roster_ref(day),
         }
         if refs["stints"]["uri"] != f"s3://{self.bucket}/{stints_prefix}{refs['stints']['sha256']}.json":
             raise MinutesError("Invalid canonical stints reference.")
-        if not re.fullmatch(
-            re.escape(f"s3://{self.bucket}/{injuries_prefix}")+r"selection_sha256=[a-f0-9]{64}/statuses\.json",
-            refs["injuries"]["uri"],
-        ):
-            raise MinutesError("Invalid canonical injury status reference.")
         stints = self.read_reference(refs["stints"], stints_prefix)
-        injuries = self.read_reference(refs["injuries"], injuries_prefix)
         rosters = self.read_reference(refs["rosters"], roster_prefix)
-        if injuries.get("cutoff_source") != "nba_scheduled_start":
-            raise MinutesError("Injury inputs must use the approved scheduled-tipoff cutoff.")
+        injuries = None
+        if require_injuries:
+            if not re.fullmatch(
+                re.escape(f"s3://{self.bucket}/{injuries_prefix}")+r"selection_sha256=[a-f0-9]{64}/statuses\.json",
+                refs["injuries"]["uri"],
+            ):
+                raise MinutesError("Invalid canonical injury status reference.")
+            injuries = self.read_reference(refs["injuries"], injuries_prefix)
+            if injuries.get("cutoff_source") != "nba_scheduled_start":
+                raise MinutesError("Injury inputs must use the approved scheduled-tipoff cutoff.")
         return {"stints": stints, "injuries": injuries, "rosters": rosters}, refs
 
     def save_state(self, record: dict, *, prior: dict | None, expected_etag: str | None) -> dict:
@@ -196,6 +199,8 @@ class MinutesArchive(ConfigurableResource):
             ("stints", f"lake/artifacts/stints/season={self.season}/game_date_pacific={observed_day}/"),
             ("injuries", f"lake/artifacts/injury_status_by_game_date/season={self.season}/game_date_pacific={observed_day}/"),
         ):
+            if kind == "injuries" and inputs[kind] is None and not record["validation"]["expected_game_ids"]:
+                continue
             if self._pointer_ref(prefix) != inputs[kind]:
                 raise MinutesError(f"The selected {kind} changed during this run.")
         if self._roster_ref(observed_day) != inputs["rosters"]:

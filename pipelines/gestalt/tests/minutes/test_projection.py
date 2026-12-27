@@ -15,10 +15,10 @@ from gestalt_pipelines.minutes.sensors import projections
 from gestalt_pipelines.minutes.utils import (
     MinutesError, build_game_projection, json_bytes, update_state, validate_game_projection,
 )
-from gestalt_pipelines.resources import NBAScheduleResource
+from gestalt_pipelines.resources import NBAPlayerNamesResource, NBAScheduleResource
 from gestalt_pipelines.rosters.resources import NBARosterArchive
 
-from .helpers import FIRST, FIRST_STATE, HOME, SEASON, priors, slate
+from .helpers import FIRST, FIRST_STATE, HOME, SEASON, priors, reference, slate
 from .test_asset import minutes_job
 
 DAY = FIRST+timedelta(days=1)
@@ -150,6 +150,40 @@ def test_real_job_publishes_reuses_and_preserves_started_games(projection_job):
     Clock.value = data["game"]["game_time_utc"]+timedelta(seconds=1)
     assert job.execute_in_process(partition_key=str(DAY)).success
     assert objects[key] == before and len(writes) == count
+
+
+def test_live_projection_names_new_roster_players_by_nba_id(projection_job, monkeypatch):
+    job, archive_resource, _, _, data, _, _ = projection_job
+    gid = data["game"]["game_id"]
+    newcomer = 1643265
+    unknown = 999999
+    roster = data["rosters"]
+    roster["schema_version"] = 1
+    roster["teams"][str(HOME)].extend([newcomer, unknown])
+    NBARosterArchive().publish(roster, expected_etag=None)
+    calls = []
+
+    def load_names(_):
+        calls.append(True)
+        return {newcomer: "Jonas Aidoo", 1: "Different Name"}, reference("nba-names")
+
+    monkeypatch.setattr(NBAPlayerNamesResource, "load", load_names)
+    assert job.execute_in_process(partition_key=str(DAY)).success
+    selection, _ = archive_resource.game_selection(str(DAY), gid)
+    record = archive_resource.read_reference(selection, archive_resource.game_prefix)
+    players = {player["player_id"]: player for player in record["teams"][str(HOME)]["players"]}
+    assert players[newcomer]["name"] == "Jonas Aidoo"
+    assert players[newcomer]["initialized_for_projection"]
+    assert players[newcomer]["conditional_minutes"] == data["priors"]["cold_start_minutes"]
+    assert players[newcomer]["injury_status"] == "Available"
+    assert players[unknown]["name"] is None
+    assert players[1]["name"] == "Player 1"
+    assert len(calls) == 1
+
+    Clock.value = data["game"]["game_time_utc"] + timedelta(seconds=1)
+    assert job.execute_in_process(partition_key=str(DAY)).success
+    assert archive_resource.game_selection(str(DAY), gid)[0] == selection
+    assert len(calls) == 1
 
 
 def test_projection_failure_and_real_parent_reexecution_write_linked_recovery(projection_job):

@@ -12,7 +12,9 @@ from .model import (
 from .observations import game_observations
 from .priors import initialize_player, validate_priors
 
-from ...utils import COMPLETED_GAME_DATE_CONTRACT, NBA_TEAM_IDS, PACIFIC
+from ...utils import (
+    COMPLETED_GAME_DATE_CONTRACT, NBA_TEAM_IDS, PACIFIC, model_coverage, verified_game_ids, verified_stint_games,
+)
 
 
 
@@ -31,8 +33,16 @@ def validate_state(record: dict, season: str, version: str = MODEL_VERSION) -> N
             or record.get("observed_through_game_date_pacific") != observed_day.isoformat()
             or record.get("effective_from_game_date_pacific") != str(day+timedelta(days=1))):
         raise MinutesError("Minutes require the completed-game-date contract and a matching observation cutoff.")
-    if record.get("validation", {}).get("complete") is not True:
-        raise MinutesError("Previous minutes state did not pass full-slate validation.")
+    validation = record["validation"]
+    try:
+        processed = verified_game_ids(validation, validation["expected_game_ids"])
+    except ValueError as error:
+        raise MinutesError("Previous minutes state did not pass full-slate validation.") from error
+    included_ids = set(record["included_game_ids"])
+    unresolved = set(validation.get("unresolved_game_ids", []))
+    if (not processed <= included_ids or unresolved & included_ids
+            or not set(validation.get("missing_game_ids", [])) <= unresolved):
+        raise MinutesError("Minutes state does not cover its verified games.")
     players = record["players"]
     if not isinstance(players, dict) or not players:
         raise MinutesError("Minutes state has no player catalog.")
@@ -69,7 +79,7 @@ def validate_state(record: dict, season: str, version: str = MODEL_VERSION) -> N
 
 def update_state(
     *, day: date, first_date: date, season: str, priors: dict, parent: dict | None,
-    rosters: dict, injuries: dict, stints: dict, games: list[dict], game_rosters: dict,
+    rosters: dict, injuries: dict | None, stints: dict, games: list[dict], game_rosters: dict,
     inputs: dict, version: str = MODEL_VERSION, starting_repairs: dict | None = None,
 ) -> dict:
     validate_priors(priors, season, version)
@@ -117,18 +127,19 @@ def update_state(
     for pid, tid in owners.items():
         ensure(pid)["current_team_id"] = tid
     expected = sorted(g["game_id"] for g in games)
+    try:
+        processed = verified_stint_games(stints, expected)
+    except ValueError as error:
+        raise MinutesError("Selected stints do not account for the full official slate.") from error
     if (
-        len(set(expected)) != len(expected)
-        or stints.get("season") != season or stints.get("game_date_pacific") != observed_day.isoformat()
-        or stints.get("validation", {}).get("complete") is not True
-        or stints["validation"]["expected_game_ids"] != expected
-        or stints["validation"]["processed_game_ids"] != expected
-        or set(injuries["games"]) != set(expected)
-        or injuries.get("season") != season or injuries.get("game_date_pacific") != observed_day.isoformat()
+        stints.get("season") != season or stints.get("game_date_pacific") != observed_day.isoformat()
+        or (injuries is None and bool(processed))
+        or (injuries is not None and (
+            not processed <= set(injuries["games"]) <= set(expected) or injuries.get("season") != season
+            or injuries.get("game_date_pacific") != observed_day.isoformat()
+        ))
     ):
         raise MinutesError("Selected stints and injuries do not cover the full official slate.")
-    if set(r["game_id"] for r in stints["rows"]) != set(expected):
-        raise MinutesError("Stint rows omit a scheduled game or include another date.")
     observations = []
     for game in sorted(games, key=lambda g: (g["game_time_utc"], g["game_id"])):
         gid = game["game_id"]
@@ -136,6 +147,8 @@ def update_state(
             raise MinutesError(f"Game {gid} has already been applied to the parent state.")
         if game["game_time_utc"].astimezone(PACIFIC).date() != observed_day:
             raise MinutesError("Official game belongs to a different Pacific date.")
+        if gid not in processed:
+            continue
         game_rows = [r for r in stints["rows"] if r["game_id"] == gid]
         selected_roster = game_rosters.get(gid)
         if selected_roster is None or selected_roster["cutoff_selection"]["scheduled_start_utc"] != game["game_time_utc"].isoformat():
@@ -161,7 +174,7 @@ def update_state(
         included.add(gid)
     for row in players.values():
         row["estimate"] = estimate(row["starting_minutes"], row["history"])
-    retained = {h["game_id"] for p in players.values() for h in p["history"]} | set(expected)
+    retained = {h["game_id"] for p in players.values() for h in p["history"]} | processed
     record = {
         "schema_version": 1, "artifact_kind": "conditional_minutes_state",
         "purpose": "daily_model_state", "season": season, "game_date_pacific": day.isoformat(),
@@ -174,7 +187,7 @@ def update_state(
         "game_inputs": {gid: ref for gid, ref in sorted(game_inputs.items()) if gid in retained},
         "observations": observations,
         "validation": {
-            "complete": True, "expected_game_ids": expected, "processed_game_ids": expected,
+            **model_coverage(stints, parent),
             "rostered_player_count": len(owners), "retained_player_count": len(players),
             "team_count": 30, "classifications": dict(Counter(r["classification"] for r in observations)),
         },

@@ -262,3 +262,37 @@ def test_saved_minutes_repair_uses_exact_version_and_only_applies_from_effective
     objects[key] = json_bytes(document)
     with pytest.raises(ValueError, match="Invalid starting value"):
         archive.load_repairs("2026-11-23")
+
+
+@pytest.mark.parametrize("missing", [None, "stints", "rosters"])
+def test_empty_slate_carries_state_without_injuries_but_requires_stints_and_rosters(minutes_job, monkeypatch, missing):
+    job, a, objects, _, _ = minutes_job
+    assert job.execute_in_process(partition_key=str(FIRST_STATE)).success
+    previous, previous_ref, _ = a.state(str(FIRST_STATE))
+    off_day = FIRST_STATE + timedelta(days=1)
+    _, schedule_ref = NBAScheduleResource(season=SEASON).load()
+    monkeypatch.setattr(NBAScheduleResource, "games_for_date", lambda *args, **kwargs: ([], schedule_ref))
+    prefix = f"lake/artifacts/stints/season={SEASON}/game_date_pacific={off_day}/"
+    if missing != "stints":
+        raw = json_bytes({"season": SEASON, "game_date_pacific": str(off_day), "rows": [],
+                          "validation": {"complete": True, "expected_game_ids": [], "processed_game_ids": []}})
+        digest = sha256(raw).hexdigest()
+        objects[prefix+digest+".json"] = raw
+        objects[prefix+"latest.json"] = json_bytes({"uri": "s3://nba-gestalt-data/"+prefix+digest+".json", "sha256": digest})
+    if missing != "rosters":
+        rosters = NBARosterArchive()
+        roster, _ = rosters.load(SEASON, str(FIRST_STATE))
+        rosters.publish({**roster, "game_date_pacific": str(off_day)}, expected_etag=None)
+    assert f"lake/artifacts/injury_status_by_game_date/season={SEASON}/game_date_pacific={off_day}/latest.json" not in objects
+
+    result = job.execute_in_process(partition_key=str(off_day), raise_on_error=False)
+    if missing:
+        assert not result.success and a.state_selection(str(off_day))[0] is None
+        return
+    assert result.success
+    current, _, _ = a.state(str(off_day))
+    assert current["inputs"]["injuries"] is None
+    assert current["inputs"]["parent"] == previous_ref
+    assert current["observations"] == []
+    assert current["included_game_ids"] == previous["included_game_ids"]
+    assert current["players"] == previous["players"]

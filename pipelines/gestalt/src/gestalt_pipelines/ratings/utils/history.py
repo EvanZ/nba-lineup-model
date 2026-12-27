@@ -29,44 +29,57 @@ def game_history_details(game, actual, prediction, box, possessions, inputs):
     if box.get("gameId") != gid or box.get("gameStatus") != 3:
         raise ValueError("History requires the pinned final box for its official game.")
     for record, kind in [(actual, "game_prediction_actual_minutes"), (prediction, "game_prediction")]:
-        if (record.get("artifact_kind") != kind or record.get("game_id") != gid
+        if record is not None and (record.get("artifact_kind") != kind or record.get("game_id") != gid
                 or record.get("game_date_pacific") != day):
             raise ValueError("History game evidence has a different artifact/game/date identity.")
-    if actual["baseline_prediction_purpose"] != prediction["purpose"]:
+    if actual is not None and (prediction is None or actual["baseline_prediction_purpose"] != prediction["purpose"]):
         raise ValueError("Postgame and pinned prediction purposes differ.")
     result, seen = {}, set()
     for side, other in [("home", "away"), ("away", "home")]:
         team, opponent = game[side+"_team_id"], game[other+"_team_id"]
-        if any(record[side]["team_id"] != team for record in [actual, prediction]) or box[side+"Team"]["teamId"] != team:
+        if any(record[side]["team_id"] != team for record in (actual, prediction) if record is not None) or box[side+"Team"]["teamId"] != team:
             raise ValueError("Game-history team identity differs from the official schedule.")
         score, other_score = box[side+"Team"]["score"], box[other+"Team"]["score"]
-        if actual["actual_"+side+"_score"] != score:
+        if actual is not None and actual["actual_"+side+"_score"] != score:
             raise ValueError("Postgame score differs from its pinned final box.")
-        forecasts = {p["player_id"]: p for p in prediction[side]["players"]}
-        boxes = {p["personId"]: p for p in box[side+"Team"]["players"]}
-        rows = {p["player_id"]: p for p in actual[side]["players"]}
-        if (len(forecasts) != len(prediction[side]["players"]) or len(boxes) != len(box[side+"Team"]["players"])
-                or len(rows) != len(actual[side]["players"]) or set(rows) != set(forecasts) | set(boxes)):
+        forecast_players = prediction[side]["players"] if prediction is not None else []
+        box_players = box[side+"Team"]["players"]
+        forecasts = {p["player_id"]: p for p in forecast_players}
+        boxes = {p["personId"]: p for p in box_players}
+        player_ids = forecasts.keys() | boxes.keys()
+        if len(forecasts) != len(forecast_players) or len(boxes) != len(box_players):
+            raise ValueError("Duplicate player in the pinned forecast or final box.")
+        rows = {p["player_id"]: p for p in actual[side]["players"]} if actual is not None else {}
+        if actual is not None and (len(rows) != len(actual[side]["players"]) or rows.keys() != player_ids):
             raise ValueError("History must cover the complete saved prediction/final-box player union.")
-        for pid, player in rows.items():
-            if pid in seen:
-                raise ValueError("Player appears on both teams in the same game.")
+        for pid in sorted(player_ids):
+            if type(pid) is not int or pid <= 0 or pid in seen:
+                raise ValueError("Invalid or duplicate player in game-history evidence.")
             seen.add(pid)
-            forecast, row = forecasts.get(pid), boxes.get(pid)
-            minutes = _number(player["actual_minutes"])
-            if minutes < 0 or bool(player["in_baseline_prediction"]) != (forecast is not None):
-                raise ValueError("Invalid saved actual-minute/baseline evidence.")
+            player, forecast, row = rows.get(pid), forecasts.get(pid), boxes.get(pid)
+            stamp = row.get("statistics", {}).get("minutes") if row is not None else None
+            box_minutes = None
+            if stamp:
+                match = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?", stamp)
+                if not match or not any(match.groups()):
+                    raise ValueError("Invalid minutes in the pinned final box.")
+                hours, mins, secs = (float(part or 0) for part in match.groups())
+                box_minutes = 60*hours+mins+secs/60
+            if player is not None:
+                minutes = _number(player["actual_minutes"])
+                if minutes < 0 or bool(player["in_baseline_prediction"]) != (forecast is not None):
+                    raise ValueError("Invalid saved actual-minute/baseline evidence.")
+                if box_minutes is not None and abs(minutes-box_minutes) > 1e-6:
+                    raise ValueError("Saved actual minutes differ from the pinned box.")
+            else:
+                if row is not None and box_minutes is None and row.get("played") not in (False, 0, "0"):
+                    raise ValueError("Missing observed minutes in the pinned final box.")
+                minutes = box_minutes or 0
             played = row is not None and (row.get("played") in (True, 1, "1") or minutes > 0)
             if row is None and (minutes != 0 or possessions.get(pid, 0) != 0):
                 raise ValueError("A played player is missing from the pinned final box.")
-            if row is not None:
-                stamp = row.get("statistics", {}).get("minutes")
-                if stamp:
-                    match = re.fullmatch(r"PT(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?", stamp)
-                    if not match or abs(minutes-float(match[1] or 0)-float(match[2] or 0)/60) > 1e-6:
-                        raise ValueError("Saved actual minutes differ from the pinned box.")
-                if minutes > 0 and row.get("played") in (False, 0, "0"):
-                    raise ValueError("Pinned box contradicts positive played minutes.")
+            if minutes > 0 and row.get("played") in (False, 0, "0"):
+                raise ValueError("Pinned box contradicts positive played minutes.")
             status = ("not_listed" if row is None else "played" if played else
                       "inactive" if row.get("status") == "INACTIVE" else
                       "did_not_play" if row.get("played") in (False, 0, "0") else "unknown")
@@ -77,7 +90,7 @@ def game_history_details(game, actual, prediction, box, possessions, inputs):
             pregame = None if forecast is None else {k: deepcopy(forecast[k]) for k in ("nail", "projected_minutes", "injury_status", "injury_reason")}
             if pregame is not None:
                 _number(pregame["nail"]); _number(pregame["projected_minutes"])
-                if player["nail"] != pregame["nail"] or player["projected_minutes"] != pregame["projected_minutes"]:
+                if player is not None and (player["nail"] != pregame["nail"] or player["projected_minutes"] != pregame["projected_minutes"]):
                     raise ValueError("Postgame player differs from its pinned baseline prediction.")
             result[pid] = {
                 "game_id": gid, "team_id": team, "team": game[side+"_team_tricode"],
@@ -85,7 +98,7 @@ def game_history_details(game, actual, prediction, box, possessions, inputs):
                 "team_score": score, "opponent_score": other_score, "result": "W" if score > other_score else "L",
                 "participation": {"status": status, "reason": row.get("notPlayingDescription") if row else None,
                                   "box_score_row_present": row is not None},
-                "prediction_purpose": prediction["purpose"], "pregame": pregame,
+                "prediction_purpose": prediction["purpose"] if prediction is not None else None, "pregame": pregame,
                 "actual_minutes": minutes, "possessions": _number(possessions.get(pid, 0)),
                 "stats": stats, "inputs": deepcopy(inputs),
             }
@@ -145,6 +158,8 @@ def history_index(records, references, *, first_date, chain, player_id):
         **{k: head[k] for k in ("season", "model_version", "model_id", "model_run_id")},
         "player_id": player_id, "player_name": current["player_name"],
         "through_game_date_pacific": head["game_date_pacific"], "source_ratings": deepcopy(head_reference),
+        **({"unresolved_game_ids": head["validation"]["unresolved_game_ids"]}
+           if head["validation"].get("unresolved_game_ids") else {}),
         "initialization_input": deepcopy(head["inputs"]["priors"]),
         "starting_point": {"kind": "opening_prior" if first["game_date_pacific"] == first_date else "introduced_prior",
             "nail": opening["starting_nail"], "initialized_on": opening["initialized_on"],

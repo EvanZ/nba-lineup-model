@@ -6,8 +6,9 @@ from hashlib import sha256
 
 from dagster import AssetKey, AssetRecordsFilter, DagsterEventType, DagsterRunStatus, DefaultSensorStatus, RunRequest, RunStatusSensorContext, SkipReason, run_status_sensor
 
+from ...predictions.jobs import predict_game_margins_actual_minutes
 from ...utils import PACIFIC
-from ..jobs import publish_player_game_history
+from ..jobs import publish_player_game_history, update_player_ratings
 from ..partitions import ratings_dates
 from ..utils import MODEL_VERSION, json_bytes
 
@@ -37,7 +38,10 @@ def _identity(material):
     else:
         refs = {gid: {k: ref[k] for k in ("uri", "sha256")} for gid, ref in values["counterfactuals"].items()}
         root = f"{prefix}game_predictions_actual_minutes/season={season}/model_version={MODEL_VERSION}/game_date_pacific={day}/"
-        if values["game_count"] != len(refs) or values["counterfactual_count"] != len(refs):
+        unavailable = values.get("unavailable_counterfactuals", {})
+        if (values["game_count"] != len(refs) + len(unavailable)
+                or values["counterfactual_count"] != len(refs)
+                or refs.keys() & unavailable.keys()):
             raise ValueError("History source has incomplete postgame coverage.")
     for name, ref in refs.items():
         if not re.fullmatch("[a-f0-9]{64}", ref["sha256"]):
@@ -50,8 +54,9 @@ def _identity(material):
 
 @run_status_sensor(
     run_status=DagsterRunStatus.SUCCESS, request_job=publish_player_game_history,
+    monitored_jobs=[update_player_ratings, predict_game_margins_actual_minutes],
     minimum_interval_seconds=60, default_status=DefaultSensorStatus.STOPPED,
-    description="Publish complete player game history when ratings and postgame outputs are ready; older corrections refresh the latest ratings head.",
+    description="Publish player history after ratings or postgame updates, including games without a forecast.",
 )
 def publish_player_game_history_sensor(context: RunStatusSensorContext):
     if context.dagster_run.status != DagsterRunStatus.SUCCESS:
@@ -77,9 +82,10 @@ def publish_player_game_history_sensor(context: RunStatusSensorContext):
     head = eligible[-1]
     ratings = _material(context.instance, "player_ratings", head)
     postgame = _material(context.instance, "game_predictions_actual_minutes", head)
-    if ratings is None or postgame is None:
-        return SkipReason("Waiting for successful ratings and postgame outputs at the latest completed ratings head.")
-    identity = {"head": head, "ratings": _identity(ratings), "postgame": _identity(postgame)}
+    if ratings is None:
+        return SkipReason("Waiting for successful ratings at the latest completed ratings head.")
+    identity = {"head": head, "ratings": _identity(ratings),
+                "postgame": _identity(postgame) if postgame is not None else None}
     if changed.partition < head:
         identity["correction"] = {"day": changed.partition, "asset": changed.asset_key.to_user_string(), "inputs": changed_inputs}
     return RunRequest(run_key=sha256(json_bytes(identity)).hexdigest(), partition_key=head, tags={"dagster/priority": "-2"})

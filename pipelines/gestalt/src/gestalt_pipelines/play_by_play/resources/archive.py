@@ -9,12 +9,12 @@ from hashlib import sha256
 
 import boto3
 import requests
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import ClientError
 from dagster import ConfigurableResource
 
 from ..utils import check_download, official_json
 
-from ...utils import DATA_BUCKET, ERRORS_PREFIX, PACIFIC
+from ...utils import DATA_BUCKET, ERRORS_PREFIX, PACIFIC, verified_stint_games
 
 CDN_URL = "https://cdn.nba.com/static/json/liveData/playbyplay"
 ERROR_PREFIX = f"{ERRORS_PREFIX}/pipeline=play_by_play/"
@@ -102,37 +102,41 @@ class NBAPlayByPlayArchive(ConfigurableResource):
         references, failures = {}, {}
         for game in games:
             game_id = game["game_id"]
+            latest_key = f"lake/raw/cdn/playbyplay/season={season}/game_id={game_id}/latest.json"
+            prior, etag = self._load_latest(client, latest_key, season, game)
             try:
-                latest_key = f"lake/raw/cdn/playbyplay/season={season}/game_id={game_id}/latest.json"
-                prior, etag = self._load_latest(client, latest_key, season, game)
                 payload, capture = self._fetch(game_id)
-                reference = self._archive_version(
-                    client, season, game, payload, capture, run_id=run_id,
-                    prior_sha256=prior["sha256"] if prior else None,
-                )
-                pointer = {
-                    key: reference[key] for key in ("uri", "sha256", "metadata_uri", "metadata_sha256")
-                }
-                pointer.update({
-                    "season": season, "game_id": game_id,
-                    "game_date_pacific": game["game_time_utc"].astimezone(PACIFIC).date().isoformat(),
-                    "checked_at": capture["finished_at"], "run_id": run_id,
-                })
-                encoded = _json_bytes(pointer)
-                checksum = sha256(encoded)
-                condition = {"IfMatch": etag} if etag else {"IfNoneMatch": "*"}
-                client.put_object(
-                    Bucket=self.bucket, Key=latest_key, Body=encoded, ContentType="application/json",
-                    ChecksumAlgorithm="SHA256",
-                    ChecksumSHA256=base64.b64encode(checksum.digest()).decode("ascii"),
-                    **condition,
-                )
-                references[game_id] = {
-                    **reference, "latest_uri": f"s3://{self.bucket}/{latest_key}",
-                    "revised": bool(prior and prior["sha256"] != reference["sha256"]),
-                }
-            except (ValueError, requests.RequestException, BotoCoreError, ClientError) as error:
+            except (ValueError, requests.RequestException) as error:
                 failures[game_id] = str(error)
+                continue
+            if not payload.strip():
+                failures[game_id] = "NBA play-by-play endpoint returned no data."
+                continue
+            reference = self._archive_version(
+                client, season, game, payload, capture, run_id=run_id,
+                prior_sha256=prior["sha256"] if prior else None,
+            )
+            pointer = {
+                key: reference[key] for key in ("uri", "sha256", "metadata_uri", "metadata_sha256")
+            }
+            pointer.update({
+                "season": season, "game_id": game_id,
+                "game_date_pacific": game["game_time_utc"].astimezone(PACIFIC).date().isoformat(),
+                "checked_at": capture["finished_at"], "run_id": run_id,
+            })
+            encoded = _json_bytes(pointer)
+            checksum = sha256(encoded)
+            condition = {"IfMatch": etag} if etag else {"IfNoneMatch": "*"}
+            client.put_object(
+                Bucket=self.bucket, Key=latest_key, Body=encoded, ContentType="application/json",
+                ChecksumAlgorithm="SHA256",
+                ChecksumSHA256=base64.b64encode(checksum.digest()).decode("ascii"),
+                **condition,
+            )
+            references[game_id] = {
+                **reference, "latest_uri": f"s3://{self.bucket}/{latest_key}",
+                "revised": bool(prior and prior["sha256"] != reference["sha256"]),
+            }
         return references, failures
 
     def _load_latest(self, client, key: str, season: str, game: dict) -> tuple[dict | None, str | None]:
@@ -322,19 +326,30 @@ class NBAPlayByPlayArchive(ConfigurableResource):
             or pointer.get("season") != season or pointer.get("game_date_pacific") != day
         ):
             raise ValueError("Invalid accepted stints selection.")
-        raw = self._read(client, prefix+digest+".json")
+        self.read_stints(pointer)
+        return pointer, response["ETag"]
+
+    def read_stints(self, pointer: dict) -> dict:
+        season, day, digest = pointer["season"], pointer["game_date_pacific"], pointer["sha256"]
+        key = f"lake/artifacts/stints/season={season}/game_date_pacific={day}/{digest}.json"
+        if pointer["uri"] != f"s3://{self.bucket}/{key}":
+            raise ValueError("Invalid accepted stints reference.")
+        raw = self._read(boto3.client("s3"), key)
         record = official_json(raw)
         if (
             sha256(raw).hexdigest() != digest or record.get("season") != season
             or record.get("game_date_pacific") != day
-            or record.get("validation", {}).get("complete") is not True
         ):
             raise ValueError("Accepted stints failed checksum or coverage validation.")
-        return pointer, response["ETag"]
+        verified_stint_games(record, record["validation"]["expected_game_ids"])
+        return record
 
     def save_stints(self, record: dict, *, prior: dict | None, expected_etag: str | None) -> dict:
-        if record["validation"]["complete"] is not True:
-            raise ValueError("Cannot accept incomplete stints.")
+        processed = verified_stint_games(record, record["validation"]["expected_game_ids"])
+        if prior and not record["validation"]["complete"]:
+            previous = self.read_stints(prior)
+            if not set(previous["validation"]["processed_game_ids"]) <= processed:
+                raise ValueError("A partial refresh cannot discard previously accepted games.")
         raw = _json_bytes(record)
         digest = sha256(raw).hexdigest()
         season, day = record["season"], record["game_date_pacific"]

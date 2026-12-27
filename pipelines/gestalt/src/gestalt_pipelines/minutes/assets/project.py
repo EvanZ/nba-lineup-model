@@ -1,6 +1,8 @@
 """Game-specific player allocations, independent of the daily learning job."""
 
+from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
+from functools import cache
 
 from dagster import (
     AllPartitionMapping, AssetDep, AssetExecutionContext, AssetKey, Failure,
@@ -8,12 +10,29 @@ from dagster import (
 )
 
 from ...box_scores.resources import NBABoxScoreArchive
-from ...resources import NBAScheduleResource
+from ...resources import NBAPlayerNamesResource, NBAScheduleResource
 from ...rosters.resources import NBARosterArchive
 from ...utils import PACIFIC
 from ..partitions import game_minutes_dates
 from ..resources import MinutesArchive
 from ..utils import MinutesError, build_game_projection, implementation_identity, validate_game_projection
+
+
+def _fill_missing_player_names(
+    record: dict, load_player_names: Callable[[], tuple[dict[int, str], dict]],
+) -> dict | None:
+    unnamed = [
+        player
+        for team in record["teams"].values()
+        for player in team["players"]
+        if not (player["name"] or "").strip()
+    ]
+    if not unnamed:
+        return None
+    names, reference = load_player_names()
+    for player in unnamed:
+        player["name"] = names.get(player["player_id"], player["name"])
+    return reference
 
 
 @asset(
@@ -35,6 +54,7 @@ from ..utils import MinutesError, build_game_projection, implementation_identity
 def game_minutes(
     context: AssetExecutionContext, nba_schedule: NBAScheduleResource,
     minutes_archive: MinutesArchive, nba_roster_archive: NBARosterArchive, nba_box_score_archive: NBABoxScoreArchive,
+    nba_player_names: NBAPlayerNamesResource,
 ) -> MaterializeResult:
     day = date.fromisoformat(context.partition_key)
     now = datetime.now(UTC)
@@ -88,6 +108,7 @@ def game_minutes(
                 metadata["roster_cutoff_warning"] = MetadataValue.json(warning)
                 context.log.warning("Date-only roster timing uses D+1 assumptions: %s", warning["uri"])
             records = []
+            load_player_names = cache(nba_player_names.load)
             for game in upcoming:
                 current_gid = game["game_id"]
                 _,etag = archive.game_selection(str(day),current_gid)
@@ -97,6 +118,10 @@ def game_minutes(
                     version=archive.projection_version, starting_repairs=starting_repairs,
                     **{**data, "rosters": game_rosters[current_gid]},
                 )
+                if not historical:
+                    names_ref = _fill_missing_player_names(record, load_player_names)
+                    if names_ref is not None:
+                        metadata["player_names"] = MetadataValue.json(names_ref)
                 records.append((record,etag))
             nba_roster_archive.assert_game_selections_current(archive.season, game_rosters, nba_box_score_archive, upcoming)
             if archive.load_repairs(str(day))[1] != repair_ref:

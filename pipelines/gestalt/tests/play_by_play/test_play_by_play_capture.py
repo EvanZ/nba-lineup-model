@@ -104,22 +104,16 @@ def test_repeated_refresh_preserves_unchanged_files_and_archives_nba_corrections
     assert all(objects[key] == body for key, body in original.items())
 
 
-def test_missing_response_fails_the_date_but_retains_other_downloads(play_by_play_job):
+def test_missing_response_keeps_verified_downloads_and_allows_parsing(play_by_play_job):
     job, objects, sources, _ = play_by_play_job
     sources[GAMES[1]["game_id"]] = b""
-    result = job.execute_in_process(partition_key=DAY.isoformat(), raise_on_error=False)
-    assert not result.success
-    raw_objects = {k: v for k, v in objects.items() if not k.startswith(archive.ERROR_PREFIX)}
-    assert len(raw_objects) == 3
-    assert all(GAMES[0]["game_id"] in key for key in raw_objects)
-    [key] = [k for k in objects if k.endswith(".failure.json")]
-    event = json.loads(objects[key])
-    assert key.startswith(archive.ERROR_PREFIX+"season=2026-27/occurred_date_pacific=")
-    assert event["stage"] == "nba_play_by_play" and event["status"] == "failed"
-    assert event["dagster_run_id"] == result.run_id
-    assert event["game_date_pacific"] == DAY.isoformat()
-    assert list(event["failed_games"]) == [GAMES[1]["game_id"]]
-    assert event["source_urls"][GAMES[1]["game_id"]].endswith(GAMES[1]["game_id"]+".json")
+    result = job.execute_in_process(partition_key=DAY.isoformat(), tags={"dagster/schedule_name": "play_by_play_morning"})
+    assert result.success
+    metadata = result.asset_materializations_for_node("nba_play_by_play")[0].metadata
+    assert list(metadata["failed_games"].value) == [GAMES[1]["game_id"]]
+    assert list(metadata["play_by_play"].value) == [GAMES[0]["game_id"]]
+    assert len(objects) == 3
+    assert all(GAMES[0]["game_id"] in key for key in objects)
 
 
 def test_prohibited_existing_sidecar_fails_without_overwriting_it(play_by_play_job):
@@ -192,6 +186,7 @@ def test_reexecution_links_recovery_to_immutable_failure(play_by_play_job):
     from dagster._core.execution.api import execute_run
 
     job, objects, sources, _ = play_by_play_job
+    sources[GAMES[0]["game_id"]] = b""
     sources[GAMES[1]["game_id"]] = b""
     with DagsterInstance.ephemeral() as instance:
         failed = job.execute_in_process(
@@ -200,6 +195,7 @@ def test_reexecution_links_recovery_to_immutable_failure(play_by_play_job):
         assert not failed.success
         [failure_key] = [k for k in objects if k.endswith(".failure.json")]
         original = objects[failure_key]
+        sources[GAMES[0]["game_id"]] = payload(GAMES[0])
         sources[GAMES[1]["game_id"]] = payload(GAMES[1])
         parent = instance.get_run_by_id(failed.run_id)
         child = instance.create_run_for_job(
@@ -236,6 +232,7 @@ def test_schedule_read_failure_also_creates_error_record(monkeypatch, play_by_pl
 
 def test_logging_failure_preserves_original_dagster_error(monkeypatch, play_by_play_job):
     job, _, sources, _ = play_by_play_job
+    sources[GAMES[0]["game_id"]] = b""
     sources[GAMES[1]["game_id"]] = b""
     client = archive.boto3.client("s3")
     put = client.put_object
@@ -250,11 +247,12 @@ def test_logging_failure_preserves_original_dagster_error(monkeypatch, play_by_p
     result = job.execute_in_process(partition_key=DAY.isoformat(), raise_on_error=False)
     failure = next(e for e in result.all_events if e.event_type_value == "STEP_FAILURE")
     message = failure.event_specific_data.user_failure_data.description
-    assert "1 of 2" in message and "Could not save the S3 error record" in message
+    assert "2 of 2" in message and "Could not save the S3 error record" in message
 
 
 def test_failure_reader_rejects_wrong_partition_and_changed_bytes(play_by_play_job):
     job, objects, sources, _ = play_by_play_job
+    sources[GAMES[0]["game_id"]] = b""
     sources[GAMES[1]["game_id"]] = b""
     failed = job.execute_in_process(partition_key=DAY.isoformat(), raise_on_error=False)
     event = next(e for e in failed.all_events if e.event_type_value == "STEP_FAILURE")
@@ -298,6 +296,7 @@ def test_download_archives_response_without_parsing_events(play_by_play_job, raw
 def test_missing_endpoint_creates_s3_failure_record(play_by_play_job):
     import requests
     job, objects, sources, _ = play_by_play_job
+    sources[GAMES[0]["game_id"]] = b""
     sources[GAMES[1]["game_id"]] = requests.HTTPError("404 Client Error: Not Found")
     result = job.execute_in_process(partition_key=DAY.isoformat(), raise_on_error=False)
     assert not result.success

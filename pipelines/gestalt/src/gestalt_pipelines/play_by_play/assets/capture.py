@@ -68,9 +68,13 @@ def nba_play_by_play(
             "play_by_play": MetadataValue.json(references),
         })
         if failures:
-            raise Failure(
-                f"{len(failures)} of {len(games)} final NBA play-by-play files are unavailable for {day}.",
-            )
+            message = f"{len(failures)} of {len(games)} final NBA play-by-play files are unavailable for {day}."
+            if not references:
+                raise Failure(message)
+            # The existing success sensor must still launch parsing for the available games.
+            metadata["failed_games"] = MetadataValue.json(failures)
+            context.log.warning("%s Missing: %s", message, ", ".join(sorted(failures)))
+            return MaterializeResult(metadata=metadata)
     except Exception as error:
         message = str(error)
         metadata["failed_games"] = MetadataValue.json(failures)

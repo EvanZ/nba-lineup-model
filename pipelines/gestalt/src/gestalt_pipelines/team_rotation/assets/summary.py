@@ -50,6 +50,11 @@ def team_rotation(context: AssetExecutionContext, nba_schedule: NBAScheduleResou
         metadata.update({k: v for k, v in result.items() if k != "selections"})
         metadata["schedule"] = MetadataValue.json(schedule)
         metadata["selections"] = MetadataValue.json(result["selections"])
+        missing = {str(r["team_id"]): r["coverage"]["missing_game_ids"] for r in records
+                   if not r["coverage"]["complete"]}
+        if missing:
+            metadata["missing_games_by_team"] = MetadataValue.json(missing)
+            context.log.warning("Rotation summaries exclude rejected games: %s", missing)
         if original:
             recovery = team_rotation_archive.save_event(season=season, day=day.isoformat(), run_id=context.run_id,
                 message="All 30 team rotation summaries validated and saved.", original_failure=original)

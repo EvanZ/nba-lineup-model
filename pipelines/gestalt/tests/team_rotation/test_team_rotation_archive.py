@@ -185,3 +185,52 @@ def test_actual_failed_parent_reexecution_records_recovery(saved):
     assert event['original_failure']=={'uri':'s3://nba-gestalt-data/'+failure_key,'sha256':sha256(failure_bytes).hexdigest()}
     assert event['dagster_run_id']==recovered.run_id
     assert store.objects[failure_key]==failure_bytes
+
+
+def test_partial_slate_excludes_only_rejected_game_then_accepts_correction(saved):
+    archive, store, _, doc, accept, _, games = saved
+    original = deepcopy(doc)
+    rejected = games[-1]
+    gid = rejected["game_id"]
+    affected = {rejected["home_team_id"], rejected["away_team_id"]}
+    doc["rows"] = [row for row in doc["rows"] if row["game_id"] != gid]
+    doc["validation"].update(
+        complete=False, processed_game_ids=[games[0]["game_id"]], missing_game_ids=[gid],
+        failed_games={gid: {"message": "Missing period boundary"}},
+    )
+    source = accept()
+    records, guards, _ = prepare(saved)
+    assert len(records) == 30
+    assert sum(r["coverage"]["game_count"] for r in records) == 2
+    assert {r["team_id"] for r in records if not r["coverage"]["complete"]} == affected
+    for record in records:
+        if record["team_id"] in affected:
+            assert record["coverage"]["missing_game_ids"] == [gid]
+            assert record["inputs"]["missing_stints"] == {str(FIRST): source}
+            assert record["inputs"]["stints"] == {} and record["players"] == []
+        assert gid not in record["inputs"]["box_scores"]
+    assert not any(gid in k for k in store.reads)
+    published = archive.publish(records, guards)
+    assert published["advanced_count"] == 30
+    assert archive.publish(records, guards)["advanced_count"] == 0
+    doc.update(original)
+    accept()
+    repaired, guards, _ = prepare(saved)
+    assert all(r["coverage"]["complete"] for r in repaired)
+    assert sum(r["coverage"]["game_count"] for r in repaired) == 4
+    assert archive.publish(repaired, guards)["advanced_count"] == 4
+    for ref in published["selections"]:
+        assert ref["uri"].split("nba-gestalt-data/")[1] in store.objects
+
+
+def test_undeclared_or_falsely_declared_missing_game_cannot_advance_rotation(saved):
+    archive, store, _, doc, accept, _, games = saved
+    missing = games[-1]["game_id"]
+    doc["validation"].update(
+        complete=False, processed_game_ids=[games[0]["game_id"]], missing_game_ids=[missing],
+        failed_games={missing: {"message": "bad clock"}},
+    )
+    accept()
+    with pytest.raises(ValueError, match="complete expected slate"):
+        prepare(saved)
+    assert not store.writes

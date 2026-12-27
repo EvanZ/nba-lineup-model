@@ -307,6 +307,11 @@ def reconstruct_lineups(
             else:
                 period_active = True
                 open_stint = _open_stint(event, state, start_reason="period_start")
+                if "inferred_period_start" in event.validation_flags:
+                    issues.append(LineupIssue(
+                        code="inferred_period_start", severity="warning", event_id=event.event_id,
+                        detail="The NBA start marker was missing. Full-clock substitutions established the period boundary.",
+                    ))
         elif not period_active and _has_delayed_period_start_marker(
             ordered_events,
             index,

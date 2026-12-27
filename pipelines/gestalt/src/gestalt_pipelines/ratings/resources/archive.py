@@ -315,6 +315,34 @@ class RatingsArchive(ConfigurableResource):
             raise ValueError("Ratings date selection failed read-back verification.")
         return {**reference, "reused": False}
 
+    def recover_replayed_stints(self, *, day, prior, record, run_id):
+        """Close a partial-slate alert only after both accepted model chains include its games."""
+        from ...minutes.resources import MinutesArchive
+        from ...play_by_play.resources import NBAPlayByPlayArchive
+
+        previous = self.read_state(prior, effective_date=str(day+timedelta(days=1)), observed_through=str(day))
+        failures = previous["validation"].get("stint_failures", {})
+        if not failures:
+            return []
+        minutes, minutes_ref, _ = MinutesArchive(season=self.season, bucket=self.bucket).state(str(day))
+        if minutes is None:
+            return []
+        verified = set(record["included_game_ids"]) & set(minutes["included_game_ids"])
+        archive = NBAPlayByPlayArchive(bucket=self.bucket)
+        recovered = []
+        for affected_day, failure in failures.items():
+            original = archive.read_failure(failure, season=self.season, day=affected_day, stage="nba_stints")
+            event = json.loads(self._read(failure["uri"].removeprefix(f"s3://{self.bucket}/"))[0])
+            if not set(event["failed_games"]) <= verified:
+                continue
+            recovered.append(archive.save_error_event(
+                season=self.season, day=affected_day, stage="nba_stints", run_id=run_id,
+                message=f"Repaired stints and replayed minutes and ratings through {day}.",
+                schedule=None, failed_games={}, original_failure=original,
+                inputs={"player_ratings": self.state_selection(str(day))[0], "player_minutes": minutes_ref},
+            ))
+        return recovered
+
     def save_replacement_warning(self, *, day: str, run_id: str, player: dict, inputs: dict) -> dict:
         now = datetime.now(UTC)
         event_id = sha256(json_bytes([run_id, "player_ratings", "replacement_initialization", player["player_id"]])).hexdigest()
@@ -346,8 +374,9 @@ class RatingsArchive(ConfigurableResource):
             raise ValueError("Invalid history NBA player ID.")
         return self.history_root+f"player_id={player_id}/"
 
-    def history_games(self, state, games, predictions):
-        """Read accepted postgame selections and their exact pinned inputs only."""
+    def history_games(self, state, games, predictions, nba_schedule):
+        """Read final game observations and attach available accepted forecast evidence."""
+        from ...predictions.utils import postgame_prediction_unavailable_reason
         from ..utils import game_history_details
         day = state["game_date_pacific"]
         if {g["game_id"] for g in games} != set(state["validation"]["expected_game_ids"]):
@@ -356,6 +385,10 @@ class RatingsArchive(ConfigurableResource):
         if stints.get("season") != self.season or stints.get("game_date_pacific") != day:
             raise ValueError("Pinned stints have a different season/date.")
         from math import isfinite
+        missing = set(state["validation"].get("missing_game_ids", []))
+        if missing != set(stints.get("validation", {}).get("missing_game_ids", [])):
+            raise ValueError("Pinned stints and ratings disagree on excluded games.")
+        games = [g for g in games if g["game_id"] not in missing]
         scheduled = {g["game_id"]: g for g in games}
         exposure = {gid: {} for gid in scheduled}
         observed = set()
@@ -381,12 +414,22 @@ class RatingsArchive(ConfigurableResource):
         for game in games:
             gid = game["game_id"]
             pointer, _ = predictions.selection(day, gid, actual_minutes=True)
-            if pointer is None:
-                raise FileNotFoundError(f"Missing accepted postgame details for {day}/{gid}.")
-            actual = predictions.load(pointer, actual_minutes=True)
-            prediction_ref = actual["inputs"]["prediction"]
-            prediction = predictions.load(prediction_ref)
-            box_ref = actual["inputs"]["box_score"]
+            actual_ref = {k: pointer[k] for k in ("uri", "sha256")} if pointer else None
+            sources = {"actual_minutes": actual_ref}
+            if pointer is not None:
+                actual = predictions.load(pointer, actual_minutes=True)
+                prediction_ref = actual["inputs"]["prediction"]
+                prediction = predictions.load(prediction_ref)
+                box_ref = actual["inputs"]["box_score"]
+            else:
+                actual = None
+                selected, _ = predictions.selection(day, gid)
+                prediction_ref = {k: selected[k] for k in ("uri", "sha256")} if selected else None
+                sources["prediction"] = prediction_ref
+                prediction = predictions.load(prediction_ref) if prediction_ref else None
+                if postgame_prediction_unavailable_reason(prediction, game, nba_schedule) is not None:
+                    prediction_ref, prediction = None, None
+                box_ref = stints["inputs"]["games"][gid]["box_score"]
             prefix = f"lake/raw/cdn/boxscore/season={self.season}/game_id={gid}/"
             box = self._reference_json(box_ref, prefix)["game"]
             if box_ref["metadata_uri"] != f"s3://{self.bucket}/{prefix}{box_ref['sha256']}.meta.json":
@@ -394,18 +437,19 @@ class RatingsArchive(ConfigurableResource):
             raw, _ = self._read(box_ref["metadata_uri"].removeprefix(f"s3://{self.bucket}/"))
             if sha256(raw).hexdigest() != box_ref["metadata_sha256"]:
                 raise ValueError("Pinned box sidecar failed checksum verification.")
-            reference = {k: pointer[k] for k in ("uri", "sha256")}
-            selections[(day, gid)] = reference
-            inputs = {"actual_minutes": reference, "prediction": prediction_ref, "box_score": box_ref}
+            selections[(day, gid)] = sources
+            inputs = {"actual_minutes": actual_ref, "prediction": prediction_ref, "box_score": box_ref}
             for pid, value in game_history_details(game, actual, prediction, box, exposure[gid], inputs).items():
                 details.setdefault(pid, []).append(value)
         return details, selections
 
     def assert_history_games_current(self, references, predictions):
-        for (day, gid), reference in references.items():
-            selected, _ = predictions.selection(day, gid, actual_minutes=True)
-            if selected is None or {k: selected[k] for k in ("uri", "sha256")} != reference:
-                raise ValueError("Accepted postgame selection changed during history publication; rerun the latest history head.")
+        for (day, gid), sources in references.items():
+            for name, reference in sources.items():
+                selected, _ = predictions.selection(day, gid, actual_minutes=name == "actual_minutes")
+                current = {k: selected[k] for k in ("uri", "sha256")} if selected else None
+                if current != reference:
+                    raise ValueError("Accepted game selection changed during history publication; rerun the latest history head.")
 
     def history_chain(self, day: str, *, first_date: str) -> list[tuple[dict, dict]]:
         """Load only the head's exact parent chain; no rating calculations."""
@@ -437,7 +481,8 @@ class RatingsArchive(ConfigurableResource):
                 "observed_through_game_date_pacific", "effective_from_game_date_pacific",
                 "date_contract", "calculation_contract", "players", "inputs",
             )}
-            compact["validation"] = {"expected_game_ids": current["validation"]["expected_game_ids"]}
+            compact["validation"] = {key: current["validation"][key] for key in
+                ("expected_game_ids", "missing_game_ids", "unresolved_game_ids") if key in current["validation"]}
             chain.append((compact, reference))
             parent = current["inputs"]["parent"]
             if expected == first:

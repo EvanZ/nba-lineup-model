@@ -630,10 +630,20 @@ def _continues_pending_score_event(
     )
     if not 0 <= elapsed_difference <= 1.0:
         return False
+    if event.event_type == "foul" and event.descriptor == "shooting":
+        return True
+    if event.event_type == "freethrow" and event.descriptor != "technical":
+        return True
+
+    # A defensive lane violation can precede the and-one free throw in source order.
+    previous = possession.events[-1]
     return (
-        event.event_type == "foul" and event.descriptor == "shooting"
-    ) or (
-        event.event_type == "freethrow" and event.descriptor != "technical"
+        event.event_type == "violation"
+        and event.event_subtype == "lane"
+        and event.team_id == possession.defense_team_id
+        and previous.event_type == "foul"
+        and previous.descriptor == "shooting"
+        and previous.elapsed_game_seconds == event.elapsed_game_seconds
     )
 
 

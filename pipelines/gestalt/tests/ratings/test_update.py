@@ -1,5 +1,6 @@
 """Joint evidence accumulation, roster membership and date lineage."""
 
+import json
 from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 
@@ -609,3 +610,84 @@ def test_ratings_report_applied_repair_only_after_successful_publication(manual_
     player = next(p for p in saved["players"] if p["player_id"] == 1629216)
     assert player["initialization"]["repair_input"] == ref
     assert saved["inputs"]["prior_repairs"] == ref and saved["new_replacement_player_ids"] == []
+
+
+def test_rejected_game_does_not_block_joint_update_or_following_day(daily):
+    full = update_state(**daily)
+    missing = "0022600099"
+    partial = deepcopy(daily)
+    partial["games"].append({**daily["games"][0], "game_id": missing,
+                             "home_team_id": 1610612739, "away_team_id": 1610612740})
+    partial["stints"]["validation"].update(
+        complete=False, expected_game_ids=["0022600001", missing], missing_game_ids=[missing],
+        failed_games={missing: {"message": "Game clock invalid"}},
+    )
+    result = update_state(**partial)
+    assert result["statistics"] == full["statistics"]
+    assert result["hca"] == full["hca"]
+    assert result["included_game_ids"] == ["0022600001"]
+    assert result["validation"]["unresolved_game_ids"] == [missing]
+    following = update_state(**next_date(daily, result))
+    assert following["included_game_ids"] == ["0022600001", "0022600002"]
+    assert following["validation"]["unresolved_game_ids"] == [missing]
+    assert "unresolved_game_ids" not in update_state(**next_date(daily, full))["validation"]
+
+
+@pytest.mark.parametrize("invalid", ["overlap", "unreported", "empty", "extra_rows"])
+def test_partial_coverage_must_account_for_exactly_the_verified_games(daily, invalid):
+    missing = "0022600099"
+    daily["games"].append({**daily["games"][0], "game_id": missing})
+    stints = daily["stints"]
+    coverage = stints["validation"]
+    coverage.update(complete=False, expected_game_ids=["0022600001", missing],
+                    missing_game_ids=[missing], failed_games={missing: {"message": "bad clock"}})
+    if invalid == "overlap":
+        coverage["processed_game_ids"].append(missing)
+    elif invalid == "unreported":
+        coverage["failed_games"] = {}
+    elif invalid == "empty":
+        coverage["processed_game_ids"] = []
+        coverage["missing_game_ids"].insert(0, "0022600001")
+        stints["rows"] = []
+    else:
+        stints["rows"].append({**stints["rows"][0], "game_id": missing})
+    with pytest.raises(ValueError, match="complete expected slate"):
+        update_state(**daily)
+
+
+def test_recovery_waits_for_both_models_to_include_the_repaired_game(archive, daily, monkeypatch):
+    from gestalt_pipelines.minutes.resources import MinutesArchive
+    from gestalt_pipelines.play_by_play.resources import NBAPlayByPlayArchive
+
+    resource, store = archive
+    missing = "0022600099"
+    original = NBAPlayByPlayArchive().save_error_event(
+        season=resource.season, day=str(DAY), run_id="partial", message="Missing stints",
+        schedule=None, stage="nba_stints", failed_games={missing: {"message": "bad clock"}},
+    )
+    partial = deepcopy(daily)
+    partial["games"].append({**daily["games"][0], "game_id": missing})
+    partial["stints"]["validation"].update(
+        complete=False, expected_game_ids=["0022600001", missing], missing_game_ids=[missing],
+        failed_games={missing: {"message": "bad clock"}}, failure=original,
+    )
+    previous = update_state(**partial)
+    prior = resource.save_state(previous, prior=None, expected_etag=None)
+    corrected = deepcopy(partial)
+    corrected["stints"]["rows"].extend([{**r, "game_id": missing} for r in daily["stints"]["rows"]])
+    corrected["stints"]["validation"] = {"complete": True, "expected_game_ids": ["0022600001", missing],
+                                         "processed_game_ids": ["0022600001", missing]}
+    current = update_state(**corrected)
+    pointer, etag = resource.state_selection(str(DAY))
+    resource.save_state(current, prior=pointer, expected_etag=etag)
+    minutes = {"included_game_ids": ["0022600001"]}
+    monkeypatch.setattr(MinutesArchive, "state", lambda self, day: (minutes, {"sha256": "a"*64}, None))
+    args = dict(day=DAY, prior=prior, record=current, run_id="repair")
+    assert resource.recover_replayed_stints(**args) == []
+    assert not any(key.endswith(".recovery.json") for key in store.objects)
+    minutes["included_game_ids"].append(missing)
+    [recovery] = resource.recover_replayed_stints(**args)
+    event = json.loads(store.objects[recovery["uri"].split("nba-gestalt-data/")[1]])
+    assert event["original_failure"]["sha256"] == original["sha256"]
+    assert event["stage"] == "nba_stints" and event["status"] == "recovered"
+    assert "unresolved_game_ids" not in current["validation"]

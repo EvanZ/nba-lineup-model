@@ -43,7 +43,7 @@ def _identity(material, season):
 @run_status_sensor(
     run_status=DagsterRunStatus.SUCCESS, request_job=build_team_rotation,
     minimum_interval_seconds=60, default_status=DefaultSensorStatus.STOPPED,
-    description="Refresh all 30 team rotations at the latest completed stints head; wait for full season coverage and include older corrections.",
+    description="Refresh all 30 team rotations at the latest completed stints head; include verified games and older corrections.",
 )
 def build_team_rotation_sensor(context: RunStatusSensorContext, nba_schedule: NBAScheduleResource):
     if context.dagster_run.status != DagsterRunStatus.SUCCESS:
@@ -82,8 +82,13 @@ def build_team_rotation_sensor(context: RunStatusSensorContext, nba_schedule: NB
         reference = _identity(material, season)
         expected = {g["game_id"] for g in games if g["game_time_utc"].astimezone(PACIFIC).date().isoformat() == day}
         saved = values.get("inputs", {}).get("games", {})
-        if set(saved) != expected or values.get("game_count") != len(expected):
-            return SkipReason(f"Waiting for complete official game coverage in stints for {day}.")
+        missing = values.get("missing_game_ids", [])
+        if (set(saved) != expected or values.get("game_count") != len(expected)
+                or not set(missing) <= expected or len(set(missing)) != len(missing)
+                or set(values.get("failed_games", {})) != set(missing)
+                or values.get("processed_game_count", len(expected)) != len(expected) - len(missing)
+                or (missing and len(missing) == len(expected))):
+            return SkipReason(f"Waiting for verified or explicitly rejected games in stints for {day}.")
         sources[day] = reference
     identity = {"season": season, "processing_version": PROCESSING_VERSION,
                 "head": head, "schedule": schedule, "stints": sources}

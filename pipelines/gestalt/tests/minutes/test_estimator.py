@@ -223,3 +223,25 @@ def test_played_outside_first_44_is_still_played_and_legacy_clipping_is_preserve
     assert observation["actual_minutes"] == (5 if overtime else 4)
     assert observation["role_minutes"] == 0 and observation["classification"] == "played"
     assert observation["minutes"] == 18  # Existing prior 30 minus the agreed played clipping of 12.
+
+
+def test_rejected_game_preserves_minutes_windows_and_next_day_can_update():
+    prior = priors()
+    parent = update_state(priors=prior, parent=None, **slate())
+    data = slate(FIRST + timedelta(days=1), "0022600002")
+    missing = "0022600099"
+    data["games"].append({**data["games"][0], "game_id": missing,
+                          "home_team_id": 1610612739, "away_team_id": 1610612740})
+    data["stints"]["validation"].update(
+        complete=False, expected_game_ids=["0022600002", missing], missing_game_ids=[missing],
+        failed_games={missing: {"message": "bad clock"}},
+    )
+    state = update_state(priors=prior, parent=parent, **data)
+    assert set(state["included_game_ids"]) == {"0022600001", "0022600002"}
+    assert {row["game_id"] for row in state["observations"]} == {"0022600002"}
+    assert missing not in state["game_inputs"]
+    assert state["players"]["1610612739"] == parent["players"]["1610612739"]
+    assert state["validation"]["unresolved_game_ids"] == [missing]
+    following = update_state(priors=prior, parent=state, **slate(FIRST + timedelta(days=2), "0022600003"))
+    assert following["validation"]["unresolved_game_ids"] == [missing]
+    assert len(following["players"]["1"]["history"]) == 3

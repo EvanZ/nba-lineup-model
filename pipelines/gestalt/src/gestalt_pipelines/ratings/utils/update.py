@@ -5,7 +5,9 @@ from datetime import date, timedelta
 
 from .initialization import check_source_policy, implementation_identity, json_bytes
 from .sources import HISTORICAL_INITIALIZATION_KIND, MODEL_VERSION
-from ...utils import COMPLETED_GAME_DATE_CONTRACT, PACIFIC
+from ...utils import (
+    COMPLETED_GAME_DATE_CONTRACT, PACIFIC, model_coverage, verified_game_ids, verified_stint_games,
+)
 
 CALCULATION_CONTRACT = "frozen_priors_stints_joint_hca_fixed_b2b_v1"
 
@@ -116,16 +118,10 @@ def update_state(*, day: date, first_date: date, season: str, priors: dict, pare
     if any(g["game_time_utc"].astimezone(PACIFIC).date() != day for g in games):
         raise ValueError("Ratings inputs contain another game date.")
     expected = sorted(g["game_id"] for g in games)
-    if stints is not None:
-        coverage = stints["validation"]
-        if (not coverage["complete"] or coverage["expected_game_ids"] != expected
-                or coverage["processed_game_ids"] != expected):
-            raise ValueError("Saved stints do not cover the complete expected slate.")
-    rows = stints["rows"] if stints is not None else []
-    rows_by_game = {game_id: [] for game_id in expected}
+    processed = verified_stint_games(stints, expected)
+    rows = stints["rows"]
+    rows_by_game = {game_id: [] for game_id in processed}
     for row in rows:
-        if row["game_id"] not in rows_by_game:
-            raise ValueError("Saved stints contain an unexpected game.")
         rows_by_game[row["game_id"]].append(row)
     catalog = {p["player_id"]: p for p in priors["players"]}
     prior_players = {p["player_id"]: p for p in parent["players"]} if parent else {}
@@ -157,6 +153,8 @@ def update_state(*, day: date, first_date: date, season: str, priors: dict, pare
     prior_day_teams = {g[side] for g in previous_games for side in ("home_team_id", "away_team_id")}
     diagnostics = {}
     for game in sorted(games, key=lambda g: (g["game_time_utc"], g["game_id"])):
+        if game["game_id"] not in processed:
+            continue
         flags = {side: game[f"{side}_team_id"] in prior_day_teams for side in ("home", "away")}
         b2b = (int(flags["home"])-int(flags["away"]))*priors["settings"]["fixed_back_to_back"]
         contribution = game_contribution(
@@ -223,8 +221,7 @@ def update_state(*, day: date, first_date: date, season: str, priors: dict, pare
                 "evidence_weight": solution["hca_evidence_weight"]},
         "statistics": {"player_ids": ids, "hca_column": n, "gram": gram.tolist(),
                        "score": score.tolist(), "exposure": exposure.tolist()},
-        "validation": {"complete": True, "expected_game_ids": expected,
-                       "processed_game_ids": sorted(diagnostics), "games": diagnostics,
+        "validation": {**model_coverage(stints, parent), "games": diagnostics,
                        "rostered_player_count": None if initialization_only else len(team_by_player),
                        "retained_player_count": n, "initialization_only": initialization_only},
     }
@@ -271,8 +268,13 @@ def validate_state(record: dict, season: str, *, allow_legacy_effective_date: bo
                 or record["hca"]["estimate"] != record["settings"]["hca"]["prior_mean"]
                 or any(p["nail"] != p["starting_nail"] for p in players)):
             raise ValueError("Opening-day ratings must contain initialization only.")
-    if not validation["complete"] or validation["expected_game_ids"] != validation["processed_game_ids"]:
-        raise ValueError("Ratings state does not cover its complete expected slate.")
+    processed = verified_game_ids(validation, validation["expected_game_ids"])
+    included_ids = set(record["included_game_ids"])
+    unresolved = set(validation.get("unresolved_game_ids", []))
+    if (not processed <= included_ids or unresolved & included_ids
+            or not set(validation.get("missing_game_ids", [])) <= unresolved
+            or ("games" in validation and set(validation["games"]) != processed)):
+        raise ValueError("Ratings state does not cover its verified games.")
     for p in players:
         values = [p[k] for k in ("starting_nail", "nail", "residual", "standard_error", "on_court_possessions", "information")]
         if not np.isfinite(values).all() or p["standard_error"] < 0:

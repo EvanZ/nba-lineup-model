@@ -75,17 +75,19 @@ def player_minutes(
                 raise MinutesError("No accepted minutes state for the immediately preceding date.")
         prior, etag = archive.state_selection(str(day))
         games, inputs["schedule"] = nba_schedule.games_for_date(observed_day, allow_empty=True)
-        data, refs = archive.load_day(str(observed_day))
+        data, refs = archive.load_day(str(observed_day), require_injuries=bool(games))
         inputs.update(refs)
+        processed = set(data["stints"]["validation"]["processed_game_ids"])
+        observed_games = [game for game in games if game["game_id"] in processed]
         pregame = {}
-        for game in games:
+        for game in observed_games:
             pointer, _ = archive.game_selection(str(day), game["game_id"])
             if pointer is not None:
                 projection = archive.read_reference(pointer, archive.game_prefix)
                 validate_game_projection(projection, archive.season, archive.projection_version)
                 if projection["purpose"] == "pregame_projection":
                     pregame[game["game_id"]] = {"projection": projection, "reference": {key: pointer[key] for key in ("uri", "sha256")}}
-        game_rosters = nba_roster_archive.for_games(archive.season, games, nba_schedule, pregame=pregame, box_archive=nba_box_score_archive)
+        game_rosters = nba_roster_archive.for_games(archive.season, observed_games, nba_schedule, pregame=pregame, box_archive=nba_box_score_archive)
         inputs["roster_cutoffs"] = {gid: value["cutoff_selection"] for gid, value in game_rosters.items()}
         warning = nba_roster_archive.save_cutoff_warning(season=archive.season, day=str(day), selections=game_rosters,
             run_id=context.run.run_id, consumer="update_player_minutes", occurred_at=datetime.now(UTC))
@@ -103,7 +105,7 @@ def player_minutes(
         _, current_schedule = nba_schedule.load()
         if current_schedule != inputs["schedule"]:
             raise MinutesError("The official schedule selection changed during this run.")
-        nba_roster_archive.assert_game_selections_current(archive.season, game_rosters, nba_box_score_archive, games)
+        nba_roster_archive.assert_game_selections_current(archive.season, game_rosters, nba_box_score_archive, observed_games)
         if archive.load_repairs(str(day))[1] != repair_ref:
             raise MinutesError("Starting-minutes repairs changed during this run.")
         saved = archive.save_state(record, prior=prior, expected_etag=etag)
@@ -120,6 +122,9 @@ def player_minutes(
             message += f" Could not save the S3 failure record: {write_error}"
         raise Failure(message, metadata=metadata, allow_retries=False) from error
     metadata.update({
+        "processed_game_count": len(record["validation"]["processed_game_ids"]),
+        "missing_game_ids": MetadataValue.json(record["validation"].get("missing_game_ids", [])),
+        "unresolved_game_ids": MetadataValue.json(record["validation"].get("unresolved_game_ids", [])),
         "minutes_uri": saved["uri"], "sha256": saved["sha256"], "reused": saved["reused"],
         "rostered_player_count": record["validation"]["rostered_player_count"],
         "retained_player_count": len(record["players"]), "game_count": len(games),

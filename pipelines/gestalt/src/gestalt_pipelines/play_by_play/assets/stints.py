@@ -1,4 +1,4 @@
-"""Build a complete Pacific date's stints from accepted raw NBA captures."""
+"""Publish verified stints and report each rejected game on the Pacific slate."""
 
 from datetime import date
 
@@ -40,25 +40,48 @@ def nba_stints(
                 box, ref = nba_box_score_archive.read_saved(season, game)
                 inputs["games"][game_id]["box_score"] = ref
                 game_rows, quality = parse_stints(pbp, box, game)
+                if not any(row["possessions"] > 0 for row in game_rows):
+                    raise StintsError("The game has no positive-possession evidence.")
                 rows.extend(game_rows)
                 diagnostics[game_id] = quality
-            except Exception as error:
+            except (ValueError, KeyError, IndexError, TypeError, RuntimeError, FileNotFoundError) as error:
+                if "prohibited" in str(error).lower():
+                    raise
                 failures[game_id] = {
                     "message": str(error), "error_type": type(error).__name__,
                     "details": error.details if isinstance(error, StintsError) else {},
                 }
-        if failures:
-            raise ValueError(f"{len(failures)} of {len(games)} NBA games could not be parsed for {day}.")
+        if failures and not diagnostics:
+            raise ValueError(f"All {len(games)} NBA games failed parsing for {day}.")
         expected = sorted(game["game_id"] for game in games)
         record = {
             "schema_version": 1, "season": season, "game_date_pacific": day.isoformat(),
             "processing_version": PROCESSING_VERSION, "inputs": inputs,
             "validation": {
-                "complete": True, "expected_game_ids": expected,
+                "complete": not failures, "expected_game_ids": expected,
                 "processed_game_ids": sorted(diagnostics), "games": diagnostics,
             },
             "rows": rows,
         }
+        if failures:
+            missing = sorted(failures)
+            record["validation"].update(missing_game_ids=missing, failed_games=failures)
+            message = (f"{day}: {len(diagnostics)} of {len(games)} games verified. "
+                       f"Missing stints for {', '.join(missing)}. Repair and replay from {day}.")
+            previous = archive.read_stints(prior) if prior else None
+            if previous and previous["validation"].get("failed_games") == failures and previous["inputs"] == inputs:
+                reference = previous["validation"]["failure"]
+                archive.read_failure(reference, season=season, day=str(day), stage="nba_stints")
+            else:
+                reference = archive.save_error_event(
+                    season=season, day=day.isoformat(), run_id=context.run.run_id,
+                    message=message, schedule=schedule, failed_games=failures,
+                    stage="nba_stints", inputs=inputs,
+                )
+            record["validation"]["failure"] = reference
+            metadata.update(stints_failure=MetadataValue.json(reference),
+                            failed_games=MetadataValue.json(failures))
+            context.log.warning(message)
         saved = archive.save_stints(record, prior=prior, expected_etag=etag)
     except Exception as error:
         message = str(error)
@@ -75,10 +98,13 @@ def nba_stints(
         raise Failure(message, metadata=metadata, allow_retries=False) from error
     metadata.update({
         "stints_uri": saved["uri"], "sha256": saved["sha256"], "reused": saved["reused"],
-        "game_count": len(games), "stint_count": len(rows),
+        "game_count": len(games), "processed_game_count": len(diagnostics),
+        "missing_game_ids": MetadataValue.json(sorted(failures)), "stint_count": len(rows),
         "zero_possession_stint_count": sum(not row["possessions"] for row in rows),
         "inputs": MetadataValue.json(inputs),
     })
+    if failures:
+        return MaterializeResult(metadata=metadata)
     original = None
     try:
         original = _parent_failure(

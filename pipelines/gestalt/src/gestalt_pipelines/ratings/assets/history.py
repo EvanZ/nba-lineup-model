@@ -33,7 +33,7 @@ def player_game_history(context: AssetExecutionContext, ratings_archive: Ratings
         for state, _ in chain:
             games, _ = nba_schedule.games_for_date(date.fromisoformat(state["game_date_pacific"]),
                 state["inputs"]["schedule"], allow_empty=True)
-            details, references = archive.history_games(state, games, game_prediction_archive)
+            details, references = archive.history_games(state, games, game_prediction_archive, nba_schedule)
             game_details[state["game_date_pacific"]] = details
             game_inputs.update(references)
         inputs["postgame"] = {f"{d}/{g}": ref for (d, g), ref in game_inputs.items()}

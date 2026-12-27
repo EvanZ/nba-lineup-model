@@ -164,14 +164,81 @@ def test_only_daily_capture_success_requests_same_date_stints(stints_job,schedul
             assert isinstance(request,SkipReason)
 
 
-def test_one_missing_game_does_not_publish_an_accepted_partial_date(monkeypatch,stints_job):
-    job,objects,_,_,game,_=stints_job
-    missing={**game,"game_id":"0020000002"}
-    monkeypatch.setattr(NBAScheduleResource,"games_for_date",lambda *a,**k:([game,missing],{"uri":"s3://fixture/schedule.json","sha256":"s"}))
-    failed=job.execute_in_process(partition_key=DAY,raise_on_error=False)
-    assert not failed.success
-    assert not any(k.startswith("lake/artifacts/stints/") for k in objects)
-    [key]=[k for k in objects if k.endswith(".failure.json")]
-    event=json.loads(objects[key])
-    assert list(event["failed_games"])==[missing["game_id"]]
-    assert len(event["input"]["games"][game["game_id"]])==2
+def test_one_missing_game_publishes_verified_games_and_reports_the_gap(monkeypatch, stints_job):
+    job, objects, _, _, game, _ = stints_job
+    missing = {**game, "game_id": "0020000002"}
+    monkeypatch.setattr(NBAScheduleResource, "games_for_date", lambda *a, **k: (
+        [game, missing], {"uri": "s3://fixture/schedule.json", "sha256": "s"}))
+    result = job.execute_in_process(partition_key=DAY)
+    assert result.success
+    pointer, _ = NBAPlayByPlayArchive().stints_pointer("2026-27", DAY)
+    record = json.loads(objects[pointer["uri"].split("nba-gestalt-data/")[1]])
+    coverage = record["validation"]
+    assert coverage["complete"] is False
+    assert coverage["processed_game_ids"] == [game["game_id"]]
+    assert coverage["missing_game_ids"] == [missing["game_id"]]
+    assert {row["game_id"] for row in record["rows"]} == {game["game_id"]}
+    [key] = [k for k in objects if k.endswith(".failure.json")]
+    event = json.loads(objects[key])
+    assert event["failed_games"] == coverage["failed_games"]
+    assert missing["game_id"] in event["message"]
+    assert len(event["input"]["games"][game["game_id"]]) == 2
+    assert result.asset_materializations_for_node("nba_stints")[0].metadata["missing_game_ids"].value == [missing["game_id"]]
+
+
+def test_partial_refresh_cannot_replace_prior_verified_game(monkeypatch, stints_job):
+    job, objects, _, _, game, _ = stints_job
+    missing = {**game, "game_id": "0020000002"}
+    monkeypatch.setattr(NBAScheduleResource, "games_for_date", lambda *a, **k: (
+        [game, missing], {"uri": "s3://fixture/schedule.json", "sha256": "s"}))
+    assert job.execute_in_process(partition_key=DAY).success
+    before = dict(objects)
+    assert job.execute_in_process(partition_key=DAY).success
+    assert objects == before
+    pointer, etag = NBAPlayByPlayArchive().stints_pointer("2026-27", DAY)
+    record = NBAPlayByPlayArchive().read_stints(pointer)
+    record["validation"]["processed_game_ids"] = []
+    record["validation"]["missing_game_ids"].insert(0, game["game_id"])
+    record["validation"]["failed_games"][game["game_id"]] = {"message": "bad clock"}
+    record["validation"]["games"] = {}
+    record["rows"] = []
+    with pytest.raises(ValueError, match="complete expected slate"):
+        NBAPlayByPlayArchive().save_stints(record, prior=pointer, expected_etag=etag)
+    assert objects == before
+
+
+def test_parse_error_isolated_and_corrected_slate_replaces_partial(monkeypatch, stints_job):
+    from gestalt_pipelines.play_by_play.assets import stints
+    from gestalt_pipelines.play_by_play.utils import StintsError
+
+    job, objects, _, _, first, _ = stints_job
+    second = {**first, "game_id": "0020000002"}
+    monkeypatch.setattr(NBAScheduleResource, "games_for_date", lambda *a, **k: (
+        [first, second], {"uri": "s3://fixture/schedule.json", "sha256": "s"}))
+    read_pbp = NBAPlayByPlayArchive.read_game
+    read_box = NBABoxScoreArchive.read_saved
+    monkeypatch.setattr(NBAPlayByPlayArchive, "read_game", lambda self, season, game: read_pbp(self, season, first))
+    monkeypatch.setattr(NBABoxScoreArchive, "read_saved", lambda self, season, game: read_box(self, season, first))
+    parse = stints.parse_stints
+    def parse_game(pbp, box, game):
+        rows, diagnostics = parse(pbp, box, first)
+        return [{**row, "game_id": game["game_id"]} for row in rows], diagnostics
+
+    def reject_second(pbp, box, game):
+        if game == second:
+            raise StintsError("Clock error", {"issues": [{"code": "bad_clock"}]})
+        return parse_game(pbp, box, game)
+
+    monkeypatch.setattr(stints, "parse_stints", reject_second)
+    assert job.execute_in_process(partition_key=DAY).success
+    archive = NBAPlayByPlayArchive()
+    partial, _ = archive.stints_pointer("2026-27", DAY)
+    result = archive.read_stints(partial)
+    assert result["validation"]["failed_games"][second["game_id"]]["details"]["issues"][0]["code"] == "bad_clock"
+    monkeypatch.setattr(stints, "parse_stints", parse_game)
+    assert job.execute_in_process(partition_key=DAY).success
+    corrected, _ = archive.stints_pointer("2026-27", DAY)
+    assert corrected != partial
+    assert archive.read_stints(corrected)["validation"]["complete"]
+    assert archive.read_stints(partial) == result
+    assert not any(key.endswith(".recovery.json") for key in objects)

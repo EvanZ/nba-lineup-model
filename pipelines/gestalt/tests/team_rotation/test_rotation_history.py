@@ -33,7 +33,7 @@ def synthetic_rotation_history_source():history_source()
 
 
 @pytest.fixture
-def published(saved,monkeypatch):
+def published(saved,monkeypatch,request):
     a,store,schedule,stint,accept,save,games=saved
     schedule_doc={'leagueSchedule':{'seasonYear':SEASON,'leagueId':'00','gameDates':[{'games':[]}]}}
     catalog=schedule_doc['leagueSchedule']['gameDates'][0]['games']
@@ -50,7 +50,13 @@ def published(saved,monkeypatch):
     store.objects[f'lake/raw/scheduleleaguev2/season={SEASON}/latest.json']=json_bytes(ref)
     monkeypatch.setattr(type(schedule),'load',lambda self,reference=None:(raw,ref))
     monkeypatch.setattr(type(schedule),'games_between',lambda self,first,last,reference=None,allow_empty=False:(games,ref))
-    stint['inputs']['schedule']=ref;accept()
+    stint['inputs']['schedule']=ref
+    if getattr(request, "param", None) == "partial":
+        missing = games[-1]["game_id"]
+        stint["rows"] = [row for row in stint["rows"] if row["game_id"] != missing]
+        stint["validation"].update(complete=False, processed_game_ids=[games[0]["game_id"]],
+                                   missing_game_ids=[missing], failed_games={missing: {"message": "bad clock"}})
+    accept()
     records,_,_=a.prepare(season=SEASON,day=date.fromisoformat(DAY),first_day=date.fromisoformat(DAY),nba_schedule=schedule)
     monkeypatch.setattr('gestalt_pipelines.team_rotation.resources.archive.summarize_team',lambda **kw:pytest.fail('No rotation calculation'))
     with DagsterInstance.ephemeral() as instance:
@@ -269,3 +275,22 @@ def test_acceptance_history_is_paginated_without_losing_earlier_dates(published)
     proxy=SimpleNamespace(fetch_materializations=fetch,get_run_by_id=p.instance.get_run_by_id)
     assert sorted(accepted_publications(proxy,SEASON))==[DAY,'2026-10-22']
     assert calls==[None,'next']
+
+
+@pytest.mark.parametrize("published", ["partial"], indirect=True)
+def test_history_verifies_rejected_game_against_the_pinned_stints(published):
+    p = published
+    p.emit()
+    assert p.publish()["written_count"] == 30
+    before = indexes(p)
+    affected = [r for r in p.records if not r["coverage"]["complete"]]
+    assert len(affected) == 2
+    for record in affected:
+        assert record["coverage"]["missing_game_ids"] == ["0022600002"]
+        assert list(record["inputs"]["missing_stints"]) == [DAY]
+        assert record["inputs"]["stints"] == {}
+    affected[0]["coverage"]["missing_game_ids"] = ["0022600099"]
+    p.emit()
+    with pytest.raises(ValueError, match="scheduled games"):
+        p.publish()
+    assert indexes(p) == before

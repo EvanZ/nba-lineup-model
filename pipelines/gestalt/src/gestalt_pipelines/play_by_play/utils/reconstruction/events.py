@@ -172,7 +172,37 @@ def canonical_events(payload: Mapping[str, Any]) -> list[Event]:
         previous_away_score = away_score
         previous_elapsed_game_seconds = elapsed_game_seconds
 
-    return events
+    return _restore_missing_period_starts(events)
+
+
+def _restore_missing_period_starts(events: list[Event]) -> list[Event]:
+    """Use a full-clock substitution batch between consecutive period boundaries."""
+    starts = {e.period for e in events if e.event_type == "period" and e.event_subtype == "start"}
+    ends = {e.period for e in events if e.event_type == "period" and e.event_subtype == "end"}
+    repaired = []
+    for index, event in enumerate(events):
+        repaired.append(event)
+        if (event.event_type != "substitution" or event.period in starts
+                or event.period not in ends or event.period - 1 not in ends
+                or event.seconds_remaining_period != period_duration_seconds(event.period)):
+            continue
+        following = events[index + 1]
+        if following.period != event.period or following.seconds_remaining_period >= event.seconds_remaining_period:
+            continue
+        repaired.append(Event(
+            game_id=event.game_id, event_id=f"{event.game_id}:inferred-start:{event.period}",
+            event_index=index + 1, source_action_number=0, source_order_number=event.source_order_number + 1,
+            period=event.period, period_type=event.period_type, source_clock=event.source_clock,
+            clock=event.clock, seconds_remaining_period=event.seconds_remaining_period,
+            elapsed_game_seconds=event.elapsed_game_seconds, event_type="period", event_subtype="start",
+            score_home=event.score_home, score_away=event.score_away, score_home_delta=0, score_away_delta=0,
+            validation_flags=("inferred_period_start",),
+        ))
+        starts.add(event.period)
+    if len(repaired) == len(events):
+        return events
+    return [e.model_copy(update={"event_index": i, "source_order_number": i + 1})
+            for i, e in enumerate(repaired)]
 
 
 def _has_late_source_correction(actions: Sequence[Mapping[str, Any]]) -> bool:

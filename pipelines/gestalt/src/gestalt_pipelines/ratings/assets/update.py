@@ -114,6 +114,9 @@ def player_ratings(context: AssetExecutionContext, nba_schedule: NBAScheduleReso
             message += f" Could not save the S3 failure record: {write_error}"
         raise Failure(message, metadata=metadata, allow_retries=False) from error
     metadata.update({
+        "processed_game_count": len(record["validation"]["processed_game_ids"]),
+        "missing_game_ids": MetadataValue.json(record["validation"].get("missing_game_ids", [])),
+        "unresolved_game_ids": MetadataValue.json(record["validation"].get("unresolved_game_ids", [])),
         "ratings_uri": saved["uri"], "sha256": saved["sha256"], "reused": saved["reused"],
         "game_count": len(games), "included_game_count": len(record["included_game_ids"]),
         "rostered_player_count": record["validation"]["rostered_player_count"],
@@ -125,6 +128,12 @@ def player_ratings(context: AssetExecutionContext, nba_schedule: NBAScheduleReso
         "ratings_warnings": MetadataValue.json(warnings),
     })
     try:
+        if prior and not saved["reused"] and day == datetime.now(PACIFIC).date() - timedelta(days=1):
+            recoveries = archive.recover_replayed_stints(
+                day=day, prior=prior, record=record, run_id=context.run.run_id,
+            )
+            if recoveries:
+                metadata["stint_recoveries"] = MetadataValue.json(recoveries)
         original = archive.parent_failure(context, stage="player_ratings", day=str(day))
         if original:
             recovery = archive.save_event(

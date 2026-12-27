@@ -11,7 +11,7 @@ import boto3
 from botocore.exceptions import ClientError
 from dagster import ConfigurableResource
 
-from ...utils import DATA_BUCKET, ERRORS_PREFIX, NBA_TEAM_IDS, PACIFIC
+from ...utils import DATA_BUCKET, ERRORS_PREFIX, NBA_TEAM_IDS, PACIFIC, verified_stint_games
 from ..utils import PROCESSING_VERSION, json_bytes, official_json, summarize_team, validate_rows, validate_history, validate_point
 
 
@@ -74,6 +74,7 @@ class TeamRotationArchive(ConfigurableResource):
         if selection != schedule:
             raise ValueError("Schedule selection changed during reading.")
         rows, selections, guards, boxes, names = [], {}, [(f"lake/raw/scheduleleaguev2/season={season}/latest.json", schedule_etag)], {}, {}
+        missing = set()
         for date_key in dates:
             prefix = f"lake/artifacts/stints/season={season}/game_date_pacific={date_key}/"
             pointer, etag = self._optional(prefix+"latest.json")
@@ -85,16 +86,15 @@ class TeamRotationArchive(ConfigurableResource):
             expected = {g["game_id"] for g in games if g["game_date_pacific"] == date_key}
             all_expected = {g["game_id"] for g in all_games if g["game_date_pacific"] == date_key}
             if (doc.get("season") != season or doc.get("game_date_pacific") != date_key
-                or doc.get("validation", {}).get("complete") is not True
-                or set(doc["validation"]["expected_game_ids"]) != all_expected
-                or set(doc["validation"]["processed_game_ids"]) != all_expected
-                or set(doc["inputs"]["games"]) != all_expected):
-                raise ValueError(f"Incomplete accepted stints for {date_key}.")
+                    or doc.get("processing_version") != pointer.get("processing_version")
+                    or set(doc["inputs"]["games"]) != all_expected):
+                raise ValueError(f"Invalid accepted stints for {date_key}.")
+            processed = verified_stint_games(doc, sorted(all_expected))
+            missing.update(expected - processed)
+            expected &= processed
             guards.append((prefix+"latest.json", etag))
             selections[date_key] = pointer
             rows.extend(r for r in doc["rows"] if r["game_id"] in expected)
-            if any(r["game_id"] not in all_expected for r in doc["rows"]):
-                raise ValueError("Stints contain an unscheduled game.")
             for gid in sorted(expected):
                 ref = doc["inputs"]["games"][gid]["box_score"]
                 prefix_box = f"lake/raw/cdn/boxscore/season={season}/game_id={gid}/"
@@ -119,15 +119,21 @@ class TeamRotationArchive(ConfigurableResource):
                         if name.strip():
                             names[pid] = name.strip()
                 boxes[gid] = ref
-        validate_rows(rows, games)
+        verified = [g for g in games if g["game_id"] not in missing]
+        validate_rows(rows, verified)
         records = []
         for tid, label in sorted(teams.items()):
-            own = [g for g in games if tid in (g["home_team_id"], g["away_team_id"])]
+            own = [g for g in verified if tid in (g["home_team_id"], g["away_team_id"])]
+            omitted = [g for g in games if g["game_id"] in missing and tid in (g["home_team_id"], g["away_team_id"])]
             inputs = {"schedule": schedule,
                       "stints": {d: selections[d] for d in sorted({g["game_date_pacific"] for g in own})},
                       "box_scores": {g["game_id"]: boxes[g["game_id"]] for g in own}}
-            records.append(summarize_team(season=season, day=day.isoformat(), team_id=tid,
-                                         team=label, games=games, rows=rows, names=names, inputs=inputs))
+            summary = summarize_team(season=season, day=day.isoformat(), team_id=tid,
+                                     team=label, games=verified, rows=rows, names=names, inputs=inputs)
+            if omitted:
+                summary["coverage"].update(complete=False, missing_game_ids=sorted(g["game_id"] for g in omitted))
+                inputs["missing_stints"] = {g["game_date_pacific"]: selections[g["game_date_pacific"]] for g in omitted}
+            records.append(summary)
         return records, guards, schedule
 
     def _immutable(self, key, raw):
@@ -148,8 +154,17 @@ class TeamRotationArchive(ConfigurableResource):
         if {r["team_id"] for r in records} != set(NBA_TEAM_IDS) or len(records) != 30:
             raise ValueError("Publication requires exactly all 30 team summaries.")
         identities = {(r["season"], r["game_date_pacific"]) for r in records}
-        if len(identities) != 1 or any(r["coverage"]["complete"] is not True for r in records):
-            raise ValueError("Publication requires complete summaries for one season/date.")
+        if len(identities) != 1:
+            raise ValueError("Publication requires one season/date.")
+        for record in records:
+            coverage = record["coverage"]
+            missing = coverage.get("missing_game_ids", [])
+            if (coverage["complete"] is not (not missing)
+                    or bool(missing) != bool(record["inputs"].get("missing_stints"))
+                    or coverage["game_count"] != len(coverage["game_ids"])
+                    or set(coverage["game_ids"]) != set(record["inputs"]["box_scores"])
+                    or set(coverage["game_ids"]) & set(missing)):
+                raise ValueError("Rotation summary has inconsistent game coverage.")
         staged = []
         for record in records:
             raw = json_bytes(record)
@@ -257,13 +272,12 @@ class TeamRotationArchive(ConfigurableResource):
                     if (record.get("schema_version") != 1 or record.get("artifact_kind") != "team_rotation"
                         or record.get("processing_version") != PROCESSING_VERSION
                         or record.get("season") != season or record.get("team_id") != tid
-                        or record.get("game_date_pacific") != point["game_date_pacific"]
-                        or record.get("coverage", {}).get("complete") is not True):
+                        or record.get("game_date_pacific") != point["game_date_pacific"]):
                         raise ValueError("Accepted rotation summary has inconsistent identity or coverage.")
                     inputs = record["inputs"]
                     ref = inputs["schedule"]
                     add(ref, f"lake/raw/scheduleleaguev2/season={season}/sha256={ref['sha256']}/schedule.json", schedule=True)
-                    for day, ref in inputs["stints"].items():
+                    for day, ref in {**inputs["stints"], **inputs.get("missing_stints", {})}.items():
                         add(ref, f"lake/artifacts/stints/season={season}/game_date_pacific={day}/{ref['sha256']}.json")
                     for gid, ref in inputs["box_scores"].items():
                         base = f"lake/raw/cdn/boxscore/season={season}/game_id={gid}/{ref['sha256']}"
@@ -278,7 +292,7 @@ class TeamRotationArchive(ConfigurableResource):
                 schedule = originals[inputs["schedule"]["uri"]]["leagueSchedule"]
                 if str(schedule["seasonYear"]) != season or str(schedule["leagueId"]) != "00":
                     raise ValueError("Pinned rotation schedule has a different season/league.")
-                expected, dates = set(), set()
+                expected = {}
                 for group in schedule["gameDates"]:
                     for game in group["games"]:
                         if not str(game["gameId"]).startswith("002"):
@@ -293,24 +307,32 @@ class TeamRotationArchive(ConfigurableResource):
                             raise ValueError("Pinned schedule has an ambiguous UTC game time.")
                         gd = stamp.astimezone(PACIFIC).date().isoformat()
                         if os.environ["GESTALT_NBA_SEASON_START_DATE"] <= gd <= day:
-                            expected.add(game["gameId"]); dates.add(gd)
-                if (set(record["coverage"]["game_ids"]) != expected
-                    or record["coverage"]["game_count"] != len(expected)
-                    or set(inputs["box_scores"]) != expected or set(inputs["stints"]) != dates):
+                            expected[game["gameId"]] = gd
+                coverage = record["coverage"]
+                missing = set(coverage.get("missing_game_ids", []))
+                included = set(expected) - missing
+                if (not missing <= expected.keys() or coverage["complete"] is not (not missing)
+                        or coverage["game_ids"] != sorted(included)
+                        or coverage["game_count"] != len(included)
+                        or set(inputs["box_scores"]) != included
+                        or set(inputs["stints"]) != {expected[gid] for gid in included}
+                        or set(inputs.get("missing_stints", {})) != {expected[gid] for gid in missing}
+                        or record["last_team_game_date_pacific"] != max((expected[gid] for gid in included), default=None)):
                     raise ValueError("Pinned rotation inputs do not cover the team's scheduled games.")
-                accounted = set()
-                for date_key, ref in inputs["stints"].items():
+                sources = {**inputs["stints"], **inputs.get("missing_stints", {})}
+                for date_key, ref in sources.items():
                     stint = originals[ref["uri"]]
                     if (stint.get("season") != season or stint.get("game_date_pacific") != date_key
-                        or stint.get("validation", {}).get("complete") is not True
-                        or stint.get("processing_version") != ref.get("processing_version")):
+                            or stint.get("processing_version") != ref.get("processing_version")):
                         raise ValueError("Pinned stints have inconsistent identity/processing/coverage.")
-                    for gid in expected & set(stint["inputs"]["games"]):
-                        if stint["inputs"]["games"][gid]["box_score"] != inputs["box_scores"][gid]:
+                    processed = verified_stint_games(stint, stint["validation"]["expected_game_ids"])
+                    for gid, game_day in expected.items():
+                        if game_day != date_key:
+                            continue
+                        if gid not in stint["inputs"]["games"] or (gid in processed) != (gid in included):
+                            raise ValueError("Pinned stints do not account for all team games.")
+                        if gid in included and stint["inputs"]["games"][gid]["box_score"] != inputs["box_scores"][gid]:
                             raise ValueError("Pinned stints and summary disagree on the box-score input.")
-                        accounted.add(gid)
-                if accounted != expected:
-                    raise ValueError("Pinned stints do not account for all team games.")
                 for gid, ref in inputs["box_scores"].items():
                     box = originals[ref["uri"]]["game"]
                     if (box["gameId"] != gid or int(box["gameStatus"]) != 3

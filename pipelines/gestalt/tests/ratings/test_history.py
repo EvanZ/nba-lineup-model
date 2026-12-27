@@ -1,7 +1,7 @@
 """History copies synthetic saved states; tests never contact real S3 or fit ratings."""
 import json
 from copy import deepcopy
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 from types import SimpleNamespace
 
@@ -85,13 +85,13 @@ def saved_history(monkeypatch, record):
     for offset,state in enumerate(states):
         day=state['game_date_pacific'];games_by_day[day]=[]
         if offset==2:
-            state['inputs']['stints']=save(f'lake/artifacts/stints/season=2026-27/game_date_pacific={day}/',{'season':'2026-27','game_date_pacific':day,'rows':[]})
+            state['inputs']['stints']=save(f'lake/artifacts/stints/season=2026-27/game_date_pacific={day}/',{'season':'2026-27','game_date_pacific':day,'inputs':{'games':{gid:{'box_score':boxref}}},'rows':[]})
             continue
         gid=state['validation']['expected_game_ids'][0];home=1610612738 if offset==0 else 1610612755;away=1610612747
-        game={'game_id':gid,'game_date':day,'home_team_id':home,'away_team_id':away,'home_team_tricode':'BOS' if offset==0 else 'PHI','away_team_tricode':'LAL'}
+        game={'game_id':gid,'game_date':day,'game_time_utc':datetime.fromisoformat(day+'T21:30:00+00:00'),'home_team_id':home,'away_team_id':away,'home_team_tricode':'BOS' if offset==0 else 'PHI','away_team_tricode':'LAL'}
         games_by_day[day]=[game]
         playing={'home':[1,3,4,5,11],'away':[6,7,8,9,10]}
-        pred={'schema_version':1,'artifact_kind':'game_prediction','season':'2026-27','model_version':'v1','game_id':gid,'game_date_pacific':day,'purpose':'historical_replay'}
+        pred={'schema_version':1,'artifact_kind':'game_prediction','season':'2026-27','model_version':'v1','game_id':gid,'game_date_pacific':day,'purpose':'historical_replay','scheduled_start_utc':day+'T21:30:00+00:00'}
         box={'game':{'gameId':gid,'gameStatus':3}}
         actual={'schema_version':1,'artifact_kind':'game_prediction_actual_minutes','season':'2026-27','model_version':'v1','game_id':gid,'game_date_pacific':day,'baseline_prediction_purpose':'historical_replay','actual_home_score':110,'actual_away_score':100}
         for side,team,score in [('home',home,110),('away',away,100)]:
@@ -106,7 +106,7 @@ def saved_history(monkeypatch, record):
         actual['inputs']={'prediction':predref,'box_score':boxref}
         prefix=f'lake/artifacts/game_predictions_actual_minutes/season=2026-27/model_version=v1/game_date_pacific={day}/game_id={gid}/'
         actualref=save(prefix,actual);store.objects[prefix+'latest.json']=json_bytes({**actualref,'schema_version':1,'season':'2026-27','model_version':'v1','game_date_pacific':day,'game_id':gid})
-        state['inputs']['stints']=save(f'lake/artifacts/stints/season=2026-27/game_date_pacific={day}/',{'season':'2026-27','game_date_pacific':day,'rows':[{'game_id':gid,'home_team_id':home,'away_team_id':away,'home_player_ids':playing['home'],'away_player_ids':playing['away'],'possessions':50.25}]})
+        state['inputs']['stints']=save(f'lake/artifacts/stints/season=2026-27/game_date_pacific={day}/',{'season':'2026-27','game_date_pacific':day,'inputs':{'games':{gid:{'box_score':boxref}}},'rows':[{'game_id':gid,'home_team_id':home,'away_team_id':away,'home_player_ids':playing['home'],'away_player_ids':playing['away'],'possessions':50.25}]})
     monkeypatch.setattr(NBAScheduleResource,'games_for_date',lambda self,day,reference=None,allow_empty=False:(games_by_day[str(day)],reference))
     rewrite(archive,store,states,save)
     refs[:]=[archive.state_selection(state['game_date_pacific'])[0] for state in states]
@@ -366,7 +366,7 @@ def revise_game_box(fixture, *, corrupt=None):
     store.objects[prefix+'latest.json']=json_bytes({**pointer,**new})
 
 
-@pytest.mark.parametrize('fault',['missing','hash','sidecar','minutes','identity','status','stat'])
+@pytest.mark.parametrize('fault',['hash','sidecar','minutes','identity','status','stat'])
 def test_invalid_postgame_sources_fail_before_history_publication(saved_history,fault):
     job,a,store,_,_,_=saved_history;revise_game_box(saved_history,corrupt=fault)
     assert not job.execute_in_process(partition_key='2026-10-22',raise_on_error=False).success
@@ -428,7 +428,81 @@ def test_one_daily_record_can_retain_multiple_games(saved_history):
     _,a,_,_,_,_=saved_history
     chain=a.history_chain('2026-10-20',first_date='2026-10-20');state=chain[0][0]
     games,_=NBAScheduleResource(season='2026-27').games_for_date(FIRST)
-    details,_=a.history_games(state,games,GamePredictionArchive(season='2026-27'))
+    details,_=a.history_games(state,games,GamePredictionArchive(season='2026-27'),NBAScheduleResource(season='2026-27'))
     other=deepcopy(details[1][0]);other['game_id']='0022600099';details[1].append(other)
     records=history_records(chain,{'2026-10-20':details})
     assert len(records[1])==1 and len(records[1][0]['games'])==2
+
+
+def test_history_accepts_a_final_game_without_a_forecast_or_counterfactual(saved_history):
+    job, archive, store, _, refs, _ = saved_history
+    revise_game_box(saved_history, corrupt="missing")
+    before = dict(store.objects)
+    assert job.execute_in_process(partition_key="2026-10-22").success
+    index, _ = archive.history_selection(1)
+    assert index["source_ratings"] == refs[-1]
+    observed = load(store, index["points"][0])["games"][0]
+    assert observed["game_id"] == "0022600001"
+    assert observed["actual_minutes"] == 48 and observed["possessions"] == 50.25
+    assert observed["stats"]["points"] == 43
+    assert observed["prediction_purpose"] is None and observed["pregame"] is None
+    assert observed["inputs"]["prediction"] is None and observed["inputs"]["actual_minutes"] is None
+    assert load(store, observed["inputs"]["box_score"])["game"]["gameStatus"] == 3
+    assert load(store, index["points"][1])["games"][0]["inputs"]["prediction"] is not None
+    assert all(store.objects[k] == v for k, v in before.items())
+
+
+def test_observation_only_history_requires_the_pinned_final_box(saved_history):
+    job, archive, store, _, _, _ = saved_history
+    key = "lake/artifacts/game_predictions_actual_minutes/season=2026-27/model_version=v1/game_date_pacific=2026-10-20/game_id=0022600001/latest.json"
+    actual = load(store, json.loads(store.objects.pop(key)))
+    box_key = actual["inputs"]["box_score"]["uri"].removeprefix("s3://nba-gestalt-data/")
+    store.objects[box_key] = b"{}"
+    assert not job.execute_in_process(partition_key="2026-10-22", raise_on_error=False).success
+    assert not any(k.startswith(archive.history_root) for k in store.objects)
+
+def test_history_keeps_available_forecast_when_the_counterfactual_is_missing(saved_history):
+    job, archive, store, _, _, _ = saved_history
+    base = "season=2026-27/model_version=v1/game_date_pacific=2026-10-20/game_id=0022600001/latest.json"
+    counterfactual = json.loads(store.objects.pop("lake/artifacts/game_predictions_actual_minutes/"+base))
+    prediction = load(store, counterfactual)["inputs"]["prediction"]
+    store.objects["lake/artifacts/game_predictions/"+base] = json_bytes({
+        **prediction, "season":"2026-27", "model_version":"v1",
+        "game_id":"0022600001", "game_date_pacific":"2026-10-20",
+    })
+    assert job.execute_in_process(partition_key="2026-10-22").success
+    index, _ = archive.history_selection(1)
+    game = load(store, index["points"][0])["games"][0]
+    assert game["inputs"]["prediction"] == prediction and game["inputs"]["actual_minutes"] is None
+    assert game["pregame"]["projected_minutes"] > 0 and game["actual_minutes"] == 48
+
+
+def test_partial_slate_keeps_verified_history_and_labels_the_gap(saved_history, monkeypatch):
+    from gestalt_pipelines.resources import NBAScheduleResource
+
+    job, archive, store, states, _, save = saved_history
+    first = states[0]
+    day = first["game_date_pacific"]
+    missing = "0022600099"
+    scheduled = NBAScheduleResource.games_for_date
+
+    def games_for_date(self, selected, *args, **kwargs):
+        games, ref = scheduled(self, selected, *args, **kwargs)
+        if str(selected) == day:
+            games = [*games, {**games[0], "game_id": missing}]
+        return games, ref
+
+    monkeypatch.setattr(NBAScheduleResource, "games_for_date", games_for_date)
+    first["validation"].update(complete=False, missing_game_ids=[missing])
+    first["validation"]["expected_game_ids"].append(missing)
+    for state in states:
+        state["validation"]["unresolved_game_ids"] = [missing]
+    stints = load(store, first["inputs"]["stints"])
+    stints["validation"] = {**first["validation"], "failed_games": {missing: {"message": "invalid play"}}}
+    first["inputs"]["stints"] = save(f"lake/artifacts/stints/season=2026-27/game_date_pacific={day}/", stints)
+    rewrite(archive, store, states, save)
+    assert job.execute_in_process(partition_key="2026-10-22").success
+    index, _ = archive.history_selection(1)
+    assert index["unresolved_game_ids"] == [missing]
+    assert len(index["points"]) == 2
+    assert all(game["game_id"] != missing for point in index["points"] for game in load(store, point)["games"])

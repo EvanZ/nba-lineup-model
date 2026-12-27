@@ -5,7 +5,7 @@ import pytest
 from gestalt_pipelines.ratings.sensors import publish_player_game_history_sensor
 
 
-@op(config_schema={'day':str,'digest':str,'emit':bool,'fail':bool,'asset':str,'season':str,'tag_day':str,'empty':bool})
+@op(config_schema={'day':str,'digest':str,'emit':bool,'fail':bool,'asset':str,'season':str,'tag_day':str,'empty':bool,'unavailable':bool})
 def source(context):
     c=context.op_config;asset=c['asset'];day=c['day'];digest=c['digest']
     metadata={'season':c['season'],'model_version':'v1'}
@@ -14,7 +14,8 @@ def source(context):
     else:
         refs={} if c['empty'] else {'0022600001':{'uri':f"s3://nba-gestalt-data/lake/artifacts/game_predictions_actual_minutes/season={c['season']}/model_version=v1/game_date_pacific={day}/game_id=0022600001/{digest}.json",'sha256':digest}}
         from dagster import MetadataValue
-        metadata.update(counterfactuals=MetadataValue.json(refs),game_count=len(refs),counterfactual_count=len(refs))
+        unavailable={'0022600002':{'reason':'missing_pregame_prediction','prediction':None}} if c['unavailable'] else {}
+        metadata.update(counterfactuals=MetadataValue.json(refs),game_count=len(refs)+len(unavailable),counterfactual_count=len(refs),unavailable_counterfactuals=MetadataValue.json(unavailable))
     if c['emit']:context.log_event(AssetMaterialization(asset_key=asset,partition=day,metadata=metadata))
     if c['fail']:raise RuntimeError('Expected isolated source failure')
 
@@ -24,7 +25,7 @@ def synthetic_asset_backfill_source():source()
 
 
 def request(instance,**changes):
-    c={'day':'2026-10-21','digest':'a'*64,'emit':True,'fail':False,'asset':'player_ratings','season':'2026-27','tag_day':'','empty':False};c.update(changes)
+    c={'day':'2026-10-21','digest':'a'*64,'emit':True,'fail':False,'asset':'player_ratings','season':'2026-27','tag_day':'','empty':False,'unavailable':False};c.update(changes)
     tags={'dagster/partition':c['tag_day']} if c['tag_day'] else {'dagster/asset_partition_range_start':c['day'],'dagster/asset_partition_range_end':c['day']}
     result=synthetic_asset_backfill_source.execute_in_process(instance=instance,run_config={'ops':{'source':{'config':c}}},tags=tags,raise_on_error=False)
     kind=DagsterEventType.RUN_FAILURE if c['fail'] else DagsterEventType.RUN_SUCCESS
@@ -42,11 +43,12 @@ def fixed_clock(monkeypatch):
 
 
 @pytest.mark.parametrize('first',['player_ratings','game_predictions_actual_minutes'])
-def test_both_sources_must_succeed_and_same_inputs_deduplicate(monkeypatch,first):
+def test_ratings_can_publish_without_postgame_and_same_inputs_deduplicate(monkeypatch,first):
     monkeypatch.setattr('boto3.client',lambda *a,**kw:pytest.fail('Readiness must not call S3/providers'))
     second='game_predictions_actual_minutes' if first=='player_ratings' else 'player_ratings'
     with DagsterInstance.ephemeral() as i:
-        assert isinstance(request(i,asset=first),SkipReason)
+        expected = RunRequest if first=='player_ratings' else SkipReason
+        assert isinstance(request(i,asset=first),expected)
         ready=request(i,asset=second)
         repeat=request(i,asset=first,tag_day='2026-10-22')
         assert isinstance(ready,RunRequest) and ready.partition_key=='2026-10-21'
@@ -79,3 +81,10 @@ def test_no_game_date_can_update_current_without_game_points():
 def test_invalid_checksum_is_visible():
     with DagsterInstance.ephemeral() as i,pytest.raises(ValueError,match='checksum'):
         request(i,digest='bad')
+
+
+def test_postgame_can_declare_missing_forecasts_without_blocking_history():
+    with DagsterInstance.ephemeral() as instance:
+        assert isinstance(request(instance), RunRequest)
+        ready = request(instance, asset="game_predictions_actual_minutes", unavailable=True)
+        assert isinstance(ready, RunRequest) and ready.partition_key == "2026-10-21"

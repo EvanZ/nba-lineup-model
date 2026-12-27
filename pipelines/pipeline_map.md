@@ -232,7 +232,7 @@ This schedule normally precedes 03:00 play-by-play. On the spring DST transition
 
 The nba_play_by_play asset and capture_nba_play_by_play job use completed Pacific game-date partitions starting at GESTALT_NBA_SEASON_START_DATE. The play_by_play_morning schedule selects yesterday at 3 a.m. America/Los_Angeles each morning. Manual backfills select daily partitions of the same asset without YAML.
 
-NBAScheduleResource supplies the complete slate and exact schedule reference. Each selected game is fetched from https://cdn.nba.com/static/json/liveData/playbyplay/playbyplay_<game_id>.json on every run, including reruns, so NBA corrections can be detected. This asset archives the NBA response as received. It checks HTTP availability and a nonempty body; event ordering, completion markers, scores, player data, and JSON/event parsing belong to the separate parsing job in this pipeline. Downloads already saved are retained if another endpoint is unavailable, and the date fails visibly until every selected response is captured.
+NBAScheduleResource supplies the complete slate and exact schedule reference. Each selected game is fetched from https://cdn.nba.com/static/json/liveData/playbyplay/playbyplay_<game_id>.json on every run, including reruns, so NBA corrections can be detected. This asset archives the NBA response as received. It checks HTTP availability and a nonempty body; event ordering, completion markers, scores, player data, and JSON/event parsing belong to the separate parsing job in this pipeline. A missing response is identified by game ID in capture metadata. When at least one game was captured, the morning sensor still requests parsing. A total outage, source-policy violation or archive integrity error fails the capture.
 
 Raw bytes remain at lake/raw/cdn/playbyplay/season=<season>/game_id=<game_id>/<sha256>.json with a matching <sha256>.meta.json. Identical content reuses the saved version; changed content creates a new immutable version. Existing sidecars are checked against the source and source checksum, and missing sidecars are created. Valid existing metadata remains unchanged. The sidecar preserves the NBA source URL, response headers, collection times, game and team identities, checksum, byte count, and run details. Prohibited legacy source fields fail validation and require a separately approved repair. Date results record the exact raw and metadata references in Dagster. Each game also has latest.json in that same game directory. It contains the accepted raw and sidecar URIs and checksums, the Pacific game date, the check time, and the run ID. It advances after the raw response and sidecar are saved and their checksums verified. Conditional writes prevent an overlapping run from overwriting another accepted selection. A fresh response can select an earlier preserved version if the NBA reverts a correction.
 
@@ -251,7 +251,7 @@ s3://nba-gestalt-data/lake/artifacts/stints/season=<season>/game_date_pacific=<d
 s3://nba-gestalt-data/lake/artifacts/stints/season=<season>/game_date_pacific=<date>/latest.json
 ```
 
-The immutable file's SHA-256 covers its canonical JSON bytes. Its envelope contains schema_version, season, game_date_pacific, processing_version, inputs, validation, and rows. Validation records the expected/processed game IDs and per-game diagnostics. The pointer contains the accepted URI, checksum, season/date, and processing version. New source or processing versions preserve earlier files. Identical results reuse their file and leave an unchanged pointer untouched. Conditional pointer writes detect overlapping updates. A failed date never advances the pointer or publishes an accepted partial slate; a no-game date has explicit empty coverage and rows.
+The immutable file's SHA-256 covers its canonical JSON bytes. Its envelope contains schema_version, season, game_date_pacific, processing_version, inputs, validation, and rows. Validation records the expected/processed game IDs and per-game diagnostics. The pointer contains the accepted URI, checksum, season/date, and processing version. New source or processing versions preserve earlier files. Identical results reuse their file and leave an unchanged pointer untouched. Conditional pointer writes detect overlapping updates. A no-game date has explicit empty coverage and rows. If a game fails, the parser publishes the verified games and records complete=false, missing_game_ids, failed_games and a linked failure reference. The verified and rejected IDs must account for the full schedule exactly once. A total failure or a refresh that would discard previously accepted games preserves the prior selection.
 
 Rows contain game identity/time, stint index and period, team/player IDs, elapsed start/end/duration and source event boundaries, observed points/margin, home/away offensive possession exposure, paired possessions, and observed net rating. All lineup intervals remain, including zero-possession intervals and overtime. Net rating is null at zero exposure. Following the existing frame builder, each team possession is split equally across its reconstructed lineup segments; paired possessions are half the combined team-possession counts. These are observed data conventions, not fitted model predictions.
 
@@ -259,7 +259,7 @@ The NBA event/lineup/possession reconstruction is owned by play_by_play/utils/re
 
 The play_by_play_ready_for_stints run-success sensor requests the same date after capture_nba_play_by_play succeeds with the play_by_play_morning schedule tag. This orders parsing after the daily 3 a.m. Pacific refresh without another clock delay. Source run ID is the request key. Manual collection/backfills do not implicitly launch parsing; manual parsing/backfills use parse_nba_games independently. The sensor is enabled in the existing Dagster instance; its definition default is STOPPED.
 
-Parsing errors and linked recoveries use the existing lake/artifacts/errors/pipeline=play_by_play/season=<season>/occurred_date_pacific=<date>/ root with stage nba_stints; capture keeps stage nba_play_by_play. Failure metadata includes the exact available input selection and per-game reconstruction diagnostics. Re-execute the failed parsing run to record recovery; a fresh unrelated run does not claim recovery. Source files and previous accepted stints remain unchanged.
+Parsing errors and linked recoveries use the existing lake/artifacts/errors/pipeline=play_by_play/season=<season>/occurred_date_pacific=<date>/ root with stage nba_stints; capture keeps stage nba_play_by_play. Failure metadata includes the exact available input selection and per-game reconstruction diagnostics. Re-execute a failed parsing run to record its recovery. For a partial slate, minutes and ratings use only verified games and carry unresolved_game_ids forward. A missing game contributes no playing time, zero-minute observation, possessions, or rating evidence. Ratings and HCA use the same verified games. Player history publishes the verified games and records unresolved IDs on the index. After repairing the source, rerun parsing for the affected date, then replay minutes and ratings chronologically through yesterday, including off days. The final ratings run checks both accepted model histories before linking recovery to the partial-slate failure. The original forecast inputs remain available for audit.
 
 Runtime setup is self-contained: uv sync --project pipelines/gestalt --group dev installs the locked pipeline dependencies. No root-project installation, nba_lineup_model import, parent-checkout source path, pandas, or HTTPX is required for reconstruction. Parser fixtures are included under the pipeline tests. No fitted models, legacy releases, live APIs, or legacy orchestration definitions are loaded by parsing.
 
@@ -428,7 +428,7 @@ Conditional estimates describe how much a player plays when available. Completed
 | First-44-minute exposure | Accepted `nba_stints` JSON for completed date D |
 | Actual participation/minutes | Full-game playing time from the same validated stints; optional historical box confirmation changes only transaction-affected game membership |
 | Membership | Date D catalog plus the shared game roster selector; per-game cutoff evidence and narrowly scoped historical box confirmations are recorded |
-| Injury labels | Date D accepted `injury_status_by_game_date/latest.json` selection, using resolved NBA IDs and each game’s scheduled-tipoff cutoff |
+| Injury labels | Date D accepted `injury_status_by_game_date/latest.json` selection, using resolved NBA IDs and each game’s scheduled-tipoff cutoff. No injury artifact is required when the official slate is empty; validated stints and rosters are still required. |
 | Historical initialization | Verified conditional-only priors below; no refitting or seasonal injury overrides |
 | Previous state | Immediately preceding Pacific date of `player_minutes`, same season/model version |
 
@@ -1086,8 +1086,12 @@ and immutable checksum-verified JSON for each scheduled regular-season date;
 the final NBA boxes and metadata already pinned in those stints. Names are read
 from those boxes, never from a fresh/latest box or ranking catalog. Each team's
 output records its schedule reference, relevant stint date references, and exact
-pinned box and sidecar references. All required games must be present before any
-team output is published. NBA game IDs beginning `002` define regular season;
+pinned box and sidecar references. The producer checks every scheduled game
+against the verified and explicitly rejected IDs. A rejected game contributes no
+rotation observations. Only the two affected teams receive `coverage.complete=false`,
+`coverage.missing_game_ids` and the corresponding date references in
+`inputs.missing_stints`. Verified game dates stay in `inputs.stints`, so skipped
+games never create playback frames. NBA game IDs beginning `002` define regular season;
 preseason and the separate Cup final are excluded. Zero-game dates need no
 invented upstream materialization.
 
@@ -1134,14 +1138,14 @@ a conflict fails visibly and rerunning converges the remaining team selections.
 
 Failures leave a Dagster failure and an immutable error event; rerunning the
 failed run links a successful recovery to that exact failure. Missing or damaged
-inputs cannot produce partial-coverage summaries. A failed run can leave verified
+inputs without explicit rejection evidence still fail validation. A failed run can leave verified
 immutable staged objects; consumers follow accepted pointers only.
 
 **Automation:** `build_team_rotation_sensor` follows successful `nba_stints`
 materializations, including manual corrections and native partition backfills.
 It requests `build_team_rotation` for the newest completed stints date, using
 all official regular-season game dates from season start through that head.
-It waits if any required date lacks a successful complete source materialization.
+It waits if a required date lacks a successful materialization accounting for every game.
 No-game gaps need no invented stints. A successful empty head advances evidence
 metadata without altering numbers. An older correction refreshes the same newest
 head. Failed, unrelated, foreign-season, and uncompleted source events do not
@@ -1212,7 +1216,7 @@ continues working unchanged as the current-summary selection.
 
 Before any index is updated, all 30 proposed indexes are checked. This verifies
 original summary bytes/checksums and season/team/date/schema/processing identity,
-full scheduled team-game coverage, and checksum-verified pinned schedule, stints,
+every scheduled team game against verified and rejected IDs, and checksum-verified pinned schedule, stints,
 final boxes and sidecars. It checks the pinned inputs against each other without
 requiring any current upstream latest pointer to match them. No rotations,
 ratings, minutes, forecasts, or upstream datasets are recalculated or rewritten.

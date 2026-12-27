@@ -8,6 +8,8 @@ import pytest
 
 from gestalt_pipelines.play_by_play.utils import StintsError, parse_stints
 from gestalt_pipelines.play_by_play.utils.reconstruction.events import canonical_events
+from gestalt_pipelines.play_by_play.utils.reconstruction.lineups import LineupReconstructionError
+from gestalt_pipelines.play_by_play.utils.reconstruction.possessions import reconstruct_possessions
 
 FIXTURES = Path(__file__).parent/"fixtures"
 
@@ -124,3 +126,59 @@ def test_reused_order_number_preserves_distinct_events_in_game_clock_order(ambig
     assert [e.source_order_number for e in events] == [1, 2, 3]
     assert [e.event_id for e in events] == ["0022600045:1:2", "0022600045:30000", "0022600045:1:9"]
     assert all("source_order_repaired" in e.validation_flags for e in events)
+
+
+def test_and_one_with_clock_drift_and_defensive_lane_violation_is_one_possession():
+    actions = [
+        {"clock": "PT12M00.00S", "actionType": "period", "subType": "start"},
+        {"clock": "PT05M49.00S", "actionType": "turnover", "teamId": 200, "possession": 200},
+        {
+            "clock": "PT05M38.00S", "actionType": "3pt", "teamId": 100, "possession": 100,
+            "shotResult": "Made", "isFieldGoal": 1, "scoreHome": "3",
+        },
+        {
+            "clock": "PT05M37.00S", "actionType": "foul", "subType": "personal",
+            "descriptor": "shooting", "teamId": 200, "possession": 100, "scoreHome": "3",
+        },
+        {
+            "clock": "PT05M37.00S", "actionType": "violation", "subType": "lane",
+            "teamId": 200, "possession": 100, "scoreHome": "3",
+        },
+        {
+            "clock": "PT05M37.00S", "actionType": "freethrow", "subType": "1 of 1",
+            "teamId": 100, "possession": 100, "shotResult": "Made", "scoreHome": "4",
+        },
+        {"clock": "PT00M00.00S", "actionType": "period", "subType": "end", "scoreHome": "4"},
+    ]
+    for number, action in enumerate(actions, start=1):
+        action.update(period=3, actionNumber=number, orderNumber=number)
+    events = canonical_events({"game": {"gameId": "0022600371", "actions": actions}})
+    result = reconstruct_possessions(events, home_team_id=100, away_team_id=200)
+
+    assert len(result.possessions) == 2
+    and_one = result.possessions[1]
+    assert and_one.end_event_id == events[5].event_id
+    assert and_one.duration_seconds == 12.0
+    assert and_one.points_home == 4
+    assert and_one.event_count == 4
+    assert result.issues == []
+
+
+
+def test_missing_period_start_after_full_clock_substitutions():
+    pbp, box, game = full_game()
+    actions = pbp["game"]["actions"]
+    original, _ = parse_stints(json.dumps(pbp).encode(), json.dumps(box).encode(), game)
+    actions.remove(next(a for a in actions if a["period"] == 2 and a["actionType"] == "period" and a["subType"] == "start"))
+    rows, quality = parse_stints(json.dumps(pbp).encode(), json.dumps(box).encode(), game)
+    assert rows == original
+    assert [issue["code"] for issue in quality["issues"]].count("inferred_period_start") == 1
+    assert sum(row["duration_seconds"] for row in rows if row["period"] == 2) == 720
+
+
+def test_missing_period_start_without_full_clock_evidence_is_rejected():
+    pbp, box, game = full_game()
+    actions = pbp["game"]["actions"]
+    actions[:] = [a for a in actions if a["period"] != 2 or a["clock"] != "PT12M00.00S"]
+    with pytest.raises(LineupReconstructionError, match="outside an active period"):
+        parse_stints(json.dumps(pbp).encode(), json.dumps(box).encode(), game)
