@@ -1,12 +1,13 @@
 import json
 from copy import deepcopy
+from datetime import timedelta
 from hashlib import sha256
 
 import pytest
 from botocore.exceptions import ClientError
 from dagster import DagsterInstance
 from gestalt_pipelines.market_performance.utils import json_bytes
-from .conftest import DAY
+from .conftest import DAY, START
 
 
 def test_manual_job_saves_full_date_and_reuses_unchanged_output(setup):
@@ -40,6 +41,63 @@ def test_missing_quotes_preserve_game_and_empty_denominators(setup):
     assert record["coverage"]["missing_market_fields"]
     assert record["summary"]["model"]["brier"] is None
     assert record["games"][0]["comparisons"]["model"]["brier_loss"] is not None
+
+
+@pytest.mark.parametrize("minutes_before_tipoff", [0, 1])
+def test_revised_tipoff_preserves_scores_and_quotes_but_regrades_model(setup, monkeypatch, minutes_before_tipoff):
+    from gestalt_pipelines.resources import NBAScheduleResource
+
+    job, archive, _, data = setup
+    assert job.execute_in_process(partition_key=DAY).success
+    previous = archive.load(archive.selection(DAY)[0])
+    original_game = data["games"][0].copy()
+    original_ref = data["refs"]["schedule"]
+    data["refs"]["schedule"] = {"uri": "s3://nba-gestalt-data/test/revised-schedule.json", "sha256": "e"*64}
+    corrected = START-timedelta(minutes=15)
+    data["games"][0]["game_time_utc"] = corrected
+    data["prediction"].update(
+        purpose="pregame_projection", inputs={"schedule": original_ref},
+        generated_at_utc=(corrected-timedelta(minutes=minutes_before_tipoff)).isoformat(),
+    )
+    monkeypatch.setattr(
+        NBAScheduleResource, "games_for_date",
+        lambda self, day, reference=None, **_: (
+            [original_game] if reference is not None else data["games"], data["refs"]["schedule"],
+        ),
+    )
+    assert job.execute_in_process(partition_key=DAY).success
+    report = archive.load(archive.selection(DAY)[0])
+    old, row = previous["games"][0], report["games"][0]
+    assert row["result"] == old["result"] and row["markets"] == old["markets"]
+    assert row["scheduled_start_utc"] == corrected.isoformat()
+    assert row["inputs"] == old["inputs"]
+    if minutes_before_tipoff:
+        assert row["comparisons"]["model"]["predicted_home_margin"] == 6
+        assert row["in_shared_comparison"] is True
+    else:
+        for name in ("model", "actual_minutes_counterfactual"):
+            comparison = row["comparisons"][name]
+            assert comparison["unavailable_reason"] == "prediction_at_or_after_corrected_tipoff"
+            assert comparison["predicted_home_margin"] is None
+            assert comparison["home_win_probability"] is None
+            assert comparison["winner_correct"] is None
+            assert comparison["ats"]["result"] == "unavailable"
+        assert report["coverage"]["prediction_game_count"] == report["daily_totals"]["game_count"] == 0
+
+
+def test_completed_game_without_prediction_still_publishes_verified_markets_and_score(setup):
+    job, archive, _, data = setup
+    data["missing"] = "both"
+    assert job.execute_in_process(partition_key=DAY).success
+    report = archive.load(archive.selection(DAY)[0])
+    row = report["games"][0]
+    assert row["result"]["home_margin"] == 8
+    assert row["comparisons"]["bookmaker_consensus"]["predicted_home_margin"] == 5
+    assert row["inputs"]["prediction"] is None and row["inputs"]["actual_minutes_counterfactual"] is None
+    assert row["comparisons"]["model"]["unavailable_reason"] == "missing_pregame_prediction"
+    assert row["comparisons"]["actual_minutes_counterfactual"]["unavailable_reason"] == "missing_pregame_prediction"
+    assert report["coverage"]["completed_game_count"] == 1
+    assert report["daily_totals"]["game_count"] == 0
 
 
 @pytest.mark.parametrize("failure", ["prediction", "counter", "non_final", "stale_counter"])

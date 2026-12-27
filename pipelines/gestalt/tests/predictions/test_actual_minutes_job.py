@@ -56,6 +56,26 @@ def test_manual_counterfactual_and_identical_rerun_preserve_baseline(counter_job
     assert reads == []
 
 
+def test_missing_baseline_has_no_counterfactual_and_still_requires_a_final(counter_job, archive, box, record):
+    job, _, _, _ = counter_job
+    store, s3 = archive
+    gid = record["game_id"]
+    baseline_prefix = f"/game_predictions/season=2026-27/model_version=v1/game_date_pacific={DAY}/game_id={gid}/"
+    key = next(k for k in s3.objects if baseline_prefix in k and k.endswith("/latest.json"))
+    del s3.objects[key]
+    before = dict(s3.objects)
+    result = job.execute_in_process(partition_key=DAY)
+    assert result.success
+    metadata = result.asset_materializations_for_node("game_predictions_actual_minutes")[0].metadata
+    assert metadata["unavailable_counterfactuals"].value == {
+        gid: {"reason": "missing_pregame_prediction", "prediction": None},
+    }
+    assert store.selection(DAY, gid, actual_minutes=True)[0] is None
+    assert s3.objects == before
+    box["gameStatus"] = 2
+    assert not job.execute_in_process(partition_key=DAY, raise_on_error=False).success
+
+
 def test_extra_actual_player_uses_exact_pinned_state_and_warns(counter_job, box, archive):
     job, _, _, reads = counter_job
     box["homeTeam"]["players"][0]["personId"] = 99999
@@ -93,10 +113,18 @@ def test_actual_failure_then_real_child_reexecution_records_stage_scoped_recover
     assert all(s3.objects[k] == value for k, value in baseline.items())
 
 
-def test_missing_game_input_leaves_full_slate_unpublished(counter_job, archive, data, monkeypatch):
+def test_missing_final_box_leaves_full_slate_unpublished(counter_job, archive, data, monkeypatch):
     job, _, refs, _ = counter_job
     other = {**data["game"], "game_id": "0022609999"}
     monkeypatch.setattr(NBAScheduleResource, "games_for_date", lambda *args, **kw: ([data["game"], other], refs["schedule"]))
+    read_saved = NBABoxScoreArchive.read_saved
+
+    def read_final(self, season, game):
+        if game["game_id"] == other["game_id"]:
+            raise FileNotFoundError("No final box for this game")
+        return read_saved(self, season, game)
+
+    monkeypatch.setattr(NBABoxScoreArchive, "read_saved", read_final)
     with DagsterInstance.ephemeral() as instance:
         assert not job.execute_in_process(partition_key=DAY, instance=instance, raise_on_error=False).success
     assert not any("/game_predictions_actual_minutes/" in k and k.endswith("latest.json") for k in archive[1].objects)

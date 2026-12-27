@@ -9,6 +9,7 @@ from dagster import (
 
 from ...box_scores.resources import NBABoxScoreArchive
 from ...predictions.resources import GamePredictionArchive
+from ...predictions.utils import postgame_prediction_unavailable_reason
 from ...resources import NBAScheduleResource
 from ...utils import PACIFIC
 from ..partitions import market_performance_dates
@@ -20,7 +21,7 @@ from ..utils import (
 
 
 def _ref(pointer):
-    return {key: pointer[key] for key in ("uri", "sha256")}
+    return {key: pointer[key] for key in ("uri", "sha256")} if pointer is not None else None
 
 
 @asset(
@@ -38,7 +39,7 @@ def market_performance_by_date(
 ) -> MaterializeResult:
     day, now = context.partition_key, datetime.now(UTC)
     archive, predictions = market_performance_archive, game_prediction_archive
-    inputs, sources = {}, {}
+    inputs, sources, unavailable, market_games = {}, {}, {}, []
     try:
         if date.fromisoformat(day) >= now.astimezone(PACIFIC).date():
             raise ValueError("Select a completed Pacific game date for market performance.")
@@ -56,28 +57,40 @@ def market_performance_by_date(
             gid = game["game_id"]
             pointer, _ = predictions.selection(day, gid)
             counter_pointer, _ = predictions.selection(day, gid, actual_minutes=True)
-            if pointer is None or counter_pointer is None:
-                raise FileNotFoundError(f"Missing saved prediction or actual-minutes counterfactual for {gid}.")
-            prediction = predictions.load(pointer)
-            counter = predictions.load(counter_pointer, actual_minutes=True)
+            prediction = predictions.load(pointer) if pointer else None
+            reason = postgame_prediction_unavailable_reason(prediction, game, nba_schedule)
+            if (reason is None and counter_pointer is None) or (pointer is None and counter_pointer is not None):
+                raise FileNotFoundError(f"Incomplete saved prediction and actual-minutes counterfactual for {gid}.")
+            counter = predictions.load(counter_pointer, actual_minutes=True) if counter_pointer else None
             box_raw, box_ref = nba_box_score_archive.read_saved(archive.season, game)
             box = json.loads(box_raw)["game"]
             refs = {"prediction": _ref(pointer), "actual_minutes_counterfactual": _ref(counter_pointer), "final_box_score": box_ref}
             inputs["games"][gid] = refs
-            if (counter["inputs"]["prediction"] != refs["prediction"] or counter["inputs"]["box_score"] != box_ref
-                    or counter["actual_home_margin"] != int(box["homeTeam"]["score"])-int(box["awayTeam"]["score"])):
+            if counter is not None and (
+                counter["inputs"]["prediction"] != refs["prediction"] or counter["inputs"]["box_score"] != box_ref
+                or counter["actual_home_margin"] != int(box["homeTeam"]["score"])-int(box["awayTeam"]["score"])
+            ):
                 raise ValueError(f"The counterfactual for {gid} does not use the currently selected prediction/final box. Refresh that job first.")
-            if (box["gameStatus"] != 3 or datetime.fromisoformat(prediction["scheduled_start_utc"]) != game["game_time_utc"]
-                    or any(prediction[side]["team_id"] != game[side+"_team_id"] for side in ("home", "away"))):
-                raise ValueError(f"Non-final game or differing official matchup for {gid}.")
+            if box["gameStatus"] != 3:
+                raise ValueError(f"Non-final game for {gid}.")
             sources[gid] = (prediction, counter, box)
-        before = max((game["game_time_utc"] for game in games), default=None)
+            if reason is not None:
+                unavailable[gid] = reason
+            # A later official tipoff does not reopen the original pregame market window.
+            original_tipoff = datetime.fromisoformat(prediction["scheduled_start_utc"]) if prediction else game["game_time_utc"]
+            market_games.append({**game, "game_time_utc": min(original_tipoff, game["game_time_utc"])})
+        before = max((game["game_time_utc"] for game in market_games), default=None)
         inventory = archive.snapshot_inventory(before) if before else []
-        selected = select_markets(games, names, archive.snapshots(inventory)) if games else {}
+        selected = select_markets(market_games, names, archive.snapshots(inventory)) if games else {}
         snapshot_refs = {q["snapshot"]["uri"]: q["snapshot"] for markets in selected.values() for kind in markets.values()
                          for q in [kind["polymarket"], *kind["books"]]}
         inputs["odds_snapshots"] = [snapshot_refs[key] for key in sorted(snapshot_refs)]
-        rows = [game_result(game, *sources[game["game_id"]], selected[game["game_id"]], inputs["games"][game["game_id"]]) for game in games]
+        rows = []
+        for game in games:
+            gid = game["game_id"]
+            rows.append(game_result(
+                game, *sources[gid], selected[gid], inputs["games"][gid], unavailable_reason=unavailable.get(gid),
+            ))
         totals = daily_totals(rows)
         record = {"schema_version": 1, "artifact_kind": "market_performance", "season": archive.season,
                   "model_version": archive.model_version, "game_date_pacific": day, "generated_at": now.isoformat(),
@@ -85,7 +98,7 @@ def market_performance_by_date(
                   "input_fingerprint": fingerprint(inputs, archive.season, archive.model_version, day),
                   "games": rows, "daily_totals": totals, "summary": aggregate_totals([totals]),
                   "coverage": {"scheduled_game_count": len(games), "completed_game_count": len(rows),
-                      "prediction_game_count": len(rows), "actual_minutes_game_count": len(rows),
+                      "prediction_game_count": len(rows)-len(unavailable), "actual_minutes_game_count": len(rows)-len(unavailable),
                       "polymarket_game_count": sum(all(r["comparisons"]["polymarket"][k] is not None for k in ("home_win_probability", "predicted_home_margin")) for r in rows),
                       "bookmaker_consensus_game_count": sum(all(r["comparisons"]["bookmaker_consensus"][k] is not None for k in ("home_win_probability", "predicted_home_margin")) for r in rows),
                       "shared_comparison_game_count": totals["game_count"],
@@ -96,7 +109,8 @@ def market_performance_by_date(
             gid = game["game_id"]
             current, _ = predictions.selection(day, gid)
             counter, _ = predictions.selection(day, gid, actual_minutes=True)
-            if current is None or counter is None or _ref(current) != inputs["games"][gid]["prediction"] or _ref(counter) != inputs["games"][gid]["actual_minutes_counterfactual"]:
+            if (_ref(current) != inputs["games"][gid]["prediction"]
+                    or _ref(counter) != inputs["games"][gid]["actual_minutes_counterfactual"]):
                 raise ValueError("Accepted prediction inputs changed during evaluation.")
             if nba_box_score_archive.read_saved(archive.season, game)[1] != inputs["games"][gid]["final_box_score"]:
                 raise ValueError("The selected final box changed during evaluation.")

@@ -46,6 +46,30 @@ def prediction_fingerprint(game: dict, inputs: dict, *, version=MODEL_VERSION, i
     })).hexdigest()
 
 
+def postgame_prediction_unavailable_reason(prediction: dict | None, game: dict, nba_schedule) -> str | None:
+    """Validate the saved matchup and determine whether it can be graded as pregame."""
+    if prediction is None:
+        return "missing_pregame_prediction"
+    if any(prediction[side]["team_id"] != game[side+"_team_id"] for side in ("home", "away")):
+        raise PredictionError("Saved prediction and official scheduled matchup differ.")
+    original_tipoff = datetime.fromisoformat(prediction["scheduled_start_utc"])
+    corrected_tipoff = game["game_time_utc"]
+    if original_tipoff != corrected_tipoff:
+        original_games, _ = nba_schedule.games_for_date(
+            original_tipoff.astimezone(PACIFIC).date(), prediction["inputs"]["schedule"],
+        )
+        original = next((g for g in original_games if g["game_id"] == game["game_id"]), None)
+        if (original is None or original["game_time_utc"] != original_tipoff
+                or any(original[side+"_team_id"] != game[side+"_team_id"] for side in ("home", "away"))):
+            raise PredictionError("Saved prediction does not match its original official schedule.")
+        if prediction["purpose"] == "historical_replay" and corrected_tipoff < original_tipoff:
+            raise PredictionError("Historical replay requires revalidation against the earlier official tipoff.")
+    if (prediction["purpose"] == "pregame_projection"
+            and datetime.fromisoformat(prediction["generated_at_utc"]) >= corrected_tipoff):
+        return "prediction_at_or_after_corrected_tipoff"
+    return None
+
+
 def build_prediction(*, game: dict, day: str, season: str, ratings: dict, minutes: dict,
                      priors: dict | None, report: dict | None, b2b: dict, inputs: dict,
                      generated_at: datetime, purpose: str, version=MODEL_VERSION, first_date: str | None = None) -> dict:

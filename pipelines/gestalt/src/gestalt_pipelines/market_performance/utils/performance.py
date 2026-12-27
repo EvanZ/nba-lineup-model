@@ -52,16 +52,25 @@ def comparison(margin, probability, actual, benchmark, kind):
                     "pick": pick, "result": outcome}}
 
 
-def game_result(game, prediction, counterfactual, box, markets, inputs):
+def game_result(game, prediction, counterfactual, box, markets, inputs, *, unavailable_reason=None):
     actual = int(box["homeTeam"]["score"])-int(box["awayTeam"]["score"])
     if actual == 0:
         raise ValueError("A final NBA game cannot be tied.")
     probabilities, spreads = markets.get("h2h", {}), markets.get("spreads", {})
     consensus = spreads.get("consensus")
+    model_kind = prediction["purpose"] if prediction else "pregame_projection"
+    counterfactual_kind = "postgame_actual_minutes_counterfactual"
+    if unavailable_reason is None:
+        model = comparison(prediction["predicted_home_margin"], prediction["home_win_probability"],
+                           actual, consensus, model_kind)
+        counter = comparison(counterfactual["counterfactual_home_margin"], counterfactual["counterfactual_home_win_probability"],
+                             actual, consensus, counterfactual_kind)
+    else:
+        model = {**comparison(None, None, actual, consensus, model_kind), "unavailable_reason": unavailable_reason}
+        counter = {**comparison(None, None, actual, consensus, counterfactual_kind), "unavailable_reason": unavailable_reason}
     comparisons = {
-        "model": comparison(prediction["predicted_home_margin"], prediction["home_win_probability"], actual, consensus, prediction["purpose"]),
-        "actual_minutes_counterfactual": comparison(counterfactual["counterfactual_home_margin"], counterfactual["counterfactual_home_win_probability"],
-                                                    actual, consensus, "postgame_actual_minutes_counterfactual"),
+        "model": model,
+        "actual_minutes_counterfactual": counter,
         "polymarket": comparison(spreads.get("polymarket", {}).get("value"), probabilities.get("polymarket", {}).get("value"), actual, consensus, "market_quote"),
         "bookmaker_consensus": comparison(consensus, probabilities.get("consensus"), actual, consensus, "market_consensus"),
     }

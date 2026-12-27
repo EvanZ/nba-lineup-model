@@ -12,7 +12,7 @@ from ..partitions import actual_minutes_prediction_dates
 from ..resources import GamePredictionArchive
 from ..utils import (
     PredictionError, actual_minutes_fingerprint, build_actual_minutes_prediction,
-    extra_actual_player_ids, implementation_identity,
+    extra_actual_player_ids, implementation_identity, postgame_prediction_unavailable_reason,
 )
 
 STAGE = "game_predictions_actual_minutes"
@@ -47,18 +47,19 @@ def game_predictions_actual_minutes(
                 or len({archive.bucket, nba_schedule.bucket, ratings_archive.bucket, nba_box_score_archive.bucket}) != 1):
             raise PredictionError("Counterfactual resources use different seasons or buckets.")
         games, schedule = nba_schedule.games_for_date(date.fromisoformat(day), allow_empty=True)
-        records = []
+        records, unavailable = [], {}
         for game in games:
             current_gid = game["game_id"]
             pointer, _ = archive.selection(day, current_gid)
-            if pointer is None:
-                raise PredictionError(f"No saved game prediction for {current_gid} on {day}.")
-            prediction = archive.load(pointer)
-            if (datetime.fromisoformat(prediction["scheduled_start_utc"]) != game["game_time_utc"]
-                    or any(prediction[side]["team_id"] != game[side+"_team_id"] for side in ("home", "away"))):
-                raise PredictionError("Saved prediction and official scheduled matchup differ.")
+            prediction = archive.load(pointer) if pointer else None
+            reason = postgame_prediction_unavailable_reason(prediction, game, nba_schedule)
             raw_box, box_ref = nba_box_score_archive.read_saved(archive.season, game)
             box = json.loads(raw_box)["game"]
+            if box["gameStatus"] != 3:
+                raise PredictionError("Actual minutes require a final box score.")
+            if reason is not None:
+                unavailable[current_gid] = {"reason": reason, "prediction": _ref(pointer) if pointer else None}
+                continue
             inputs = {"prediction": _ref(pointer), "box_score": box_ref, "schedule": schedule}
             ratings, priors = None, None
             extra = extra_actual_player_ids(prediction, box)
@@ -81,6 +82,12 @@ def game_predictions_actual_minutes(
                 prediction=prediction, box=box, inputs=inputs, generated_at=now,
                 ratings=ratings, priors=priors, version=archive.model_version)
             records.append((game, record, etag, unchanged))
+        for gid, skipped in unavailable.items():
+            current, _ = archive.selection(day, gid)
+            if (_ref(current) if current else None) != skipped["prediction"]:
+                raise PredictionError("The skipped game's baseline selection changed during the counterfactual.")
+        if nba_schedule.load()[1] != schedule:
+            raise PredictionError("The schedule changed during the counterfactual.")
         for game, record, etag, unchanged in records:
             current_gid = game["game_id"]
             inputs = record["inputs"]
@@ -102,7 +109,9 @@ def game_predictions_actual_minutes(
                             context.log.warning(message)
             outputs[current_gid] = archive.save_actual_minutes(record, expected_etag=etag)
         metadata.update({"game_count": len(games), "counterfactual_count": len(outputs),
-                         "counterfactuals": MetadataValue.json(outputs), "warnings": MetadataValue.json(warnings)})
+                         "counterfactuals": MetadataValue.json(outputs),
+                         "unavailable_counterfactuals": MetadataValue.json(unavailable),
+                         "warnings": MetadataValue.json(warnings)})
     except Exception as error:
         message = str(error)
         try:

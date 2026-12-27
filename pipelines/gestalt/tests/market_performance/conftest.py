@@ -64,7 +64,7 @@ def setup(monkeypatch):
     monkeypatch.setattr(NBABoxScoreArchive, "read_saved", lambda *a: (json_bytes({"game": box}), refs["box"]))
     def selection(self, day, gid, actual_minutes=False):
         name = "counter" if actual_minutes else "prediction"
-        return (None, None) if data["missing"] == name else (refs[name], "etag")
+        return (None, None) if data["missing"] in {name, "both"} else (refs[name], "etag")
     monkeypatch.setattr(GamePredictionArchive, "selection", selection)
     monkeypatch.setattr(GamePredictionArchive, "load", lambda self, p, actual_minutes=False: deepcopy(data["counter"] if actual_minutes else data["prediction"]))
     key = "lake/raw/odds-api/season=2026-27/snapshots/20261021T232000Z.json"
