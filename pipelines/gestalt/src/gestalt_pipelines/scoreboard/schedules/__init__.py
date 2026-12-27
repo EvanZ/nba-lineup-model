@@ -58,7 +58,10 @@ def scoreboard_poll(
         if board is None:
             return RunRequest(run_key=tick_utc.isoformat(), partition_key=day.isoformat())
         games = validate_games(board.get("games"), scheduled)
-        if any(game["gameId"] in eligible and game["gameStatus"] != 3 for game in games):
+        final = {game["gameId"] for game in games if game["gameStatus"] == 3}
+        expected = {game["game_id"] for game in scheduled}
+        live_extra = any(game["gameId"] not in expected and game["gameStatus"] != 3 for game in games)
+        if eligible - final or live_extra:
             return RunRequest(run_key=tick_utc.isoformat(), partition_key=day.isoformat())
 
     return SkipReason("No unfinished games are inside the scoreboard capture window.")

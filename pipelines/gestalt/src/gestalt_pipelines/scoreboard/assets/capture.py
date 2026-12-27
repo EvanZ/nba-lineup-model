@@ -7,7 +7,7 @@ from dagster import AssetExecutionContext, MaterializeResult, MetadataValue, ass
 from ...resources import NBAScheduleResource
 from ..resources import NBAScoreboardArchive
 from ..partitions import scoreboard_dates
-from ..utils import parse_scoreboard, validate_games
+from ..utils import coverage, parse_scoreboard, validate_games
 
 from ...utils import PACIFIC
 
@@ -48,7 +48,14 @@ def nba_scoreboard(
         raise ValueError(f"NBA scoreboard returned {board['gameDate']}, not the requested slate {day}.")
 
     games = validate_games(board.get("games"), scheduled)
+    membership = coverage(games, scheduled)
     published = nba_scoreboard_archive.publish(nba_schedule.season, day, payload, fetched_at)
+    incident = nba_scoreboard_archive.report_coverage(
+        season=nba_schedule.season, day=day, captured_at=fetched_at, run_id=context.run.run_id,
+        schedule=schedule_ref, scoreboard=published, membership=membership,
+    )
+    if any(membership.values()):
+        context.log.warning("NBA scoreboard differs from the saved schedule for %s: %s", day, membership)
     return MaterializeResult(metadata={
         "game_date_pacific": day.isoformat(), "archive_only": False,
         "fetched_at": fetched_at.isoformat(),
@@ -57,4 +64,6 @@ def nba_scoreboard(
         "schedule": MetadataValue.json(schedule_ref),
         "scoreboard_uri": published["uri"],
         "sha256": published["sha256"],
+        "coverage": MetadataValue.json(membership),
+        "coverage_event": MetadataValue.json(incident),
     })

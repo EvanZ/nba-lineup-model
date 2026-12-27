@@ -3,9 +3,11 @@
 import json
 import re
 from datetime import UTC, date, datetime, timedelta
+from hashlib import sha256
+from pathlib import Path
 
 import requests
-from dagster import MaterializeResult, asset
+from dagster import Config, MaterializeResult, asset
 
 from ...resources.nba_schedule import SOURCE_URL, NBAScheduleResource
 
@@ -85,10 +87,25 @@ def _validate_schedule(payload: bytes, season: str) -> int:
     return assigned_count
 
 
+class ScheduleCaptureConfig(Config):
+    candidate_path: str | None = None
+    expected_sha256: str | None = None
+
+
 @asset(group_name="season_preparation")
-def nba_season_schedule(nba_schedule: NBAScheduleResource) -> MaterializeResult:
-    payload = _fetch_schedule()
-    fetched_at = datetime.now(UTC)
+def nba_season_schedule(config: ScheduleCaptureConfig, nba_schedule: NBAScheduleResource) -> MaterializeResult:
+    if config.candidate_path is None and config.expected_sha256 is None:
+        payload = _fetch_schedule()
+        fetched_at = datetime.now(UTC)
+    else:
+        if not config.candidate_path or not re.fullmatch(r"[0-9a-f]{64}", config.expected_sha256 or ""):
+            raise ValueError("Provide both the approved schedule file and its SHA-256 checksum.")
+        candidate = Path(config.candidate_path)
+        with candidate.open("rb") as source:
+            payload = source.read()
+            fetched_at = datetime.fromtimestamp(candidate.stat().st_mtime, UTC)
+        if sha256(payload).hexdigest() != config.expected_sha256:
+            raise ValueError("The staged NBA schedule differs from the approved checksum.")
     assigned_count = _validate_schedule(payload, nba_schedule.season)
     reference = nba_schedule.publish(payload, fetched_at=fetched_at)
     return MaterializeResult(metadata={

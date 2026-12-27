@@ -53,6 +53,18 @@ def test_poll_stops_after_final_and_continues_past_midnight(monkeypatch):
         assert len(tick(8)) == 1
         game["gameStatus"] = 3
         assert not tick(8)
+        extra = {
+            **game, "gameId": "0022601227", "gameStatus": 2,
+            "homeTeam": {"teamId": 1610612755, "teamTricode": "PHI", "score": 0},
+            "awayTeam": {"teamId": 1610612765, "teamTricode": "DET", "score": 0},
+        }
+        board["games"].append(extra)
+        assert len(tick(8)) == 1
+        extra["gameStatus"] = 3
+        assert not tick(8)
+        board["games"].remove(game)
+        assert len(tick(8)) == 1
+        board["games"] = [game]
         game["gameStatus"] = 2
         assert not tick(9)
 
